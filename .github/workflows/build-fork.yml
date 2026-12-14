@@ -1,0 +1,133 @@
+name: Appleseum fork build
+
+# Clean build of the fork from source: no third-party actions, no release
+# creation, artifacts only. Started by hand from the Actions tab or by API.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Build version (e.g. 1.2.1-fork.1)
+        required: true
+        default: 1.2.1-fork.1
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: appleseum-fork-build-${{ inputs.version }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+
+env:
+  VERSION: ${{ inputs.version }}
+  CGO_ENABLED: "0"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      ldflags: ${{ steps.frontend.outputs.ldflags }}
+    steps:
+      - name: Validate build version
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] ||
+            { echo "Invalid build version: $VERSION" >&2; exit 1; }
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            applekit/go.sum
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci --prefix frontend
+
+      - name: Build embedded frontend
+        id: frontend
+        run: |
+          export APPLESEUM_VERSION="$VERSION"
+          printf 'ldflags=%s\n' "$(node scripts/backend_build.js --ldflags)" >> "$GITHUB_OUTPUT"
+          node scripts/backend_build.js --frontend-only
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: embedded-frontend
+          path: frontend/dist/
+          if-no-files-found: error
+          retention-days: 3
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - windows-amd64
+          - linux-amd64
+          - linux-arm64
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            applekit/go.sum
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: embedded-frontend
+          path: frontend/dist/
+
+      - name: Build binary
+        run: |
+          IFS=- read -r GOOS GOARCH _ <<<"$TARGET"
+          export GOOS GOARCH
+          mkdir -p build
+          go build -trimpath \
+            -ldflags="${{ needs.prepare.outputs.ldflags }}" \
+            -o build/ ./backend/cmd/appleseum
+
+      - name: Package binary
+        run: |
+          mkdir -p pkg
+          if [[ "$TARGET" == windows-* ]]; then
+            cp build/appleseum.exe pkg/
+          else
+            cp build/appleseum pkg/
+          fi
+          cp README.md README_RU.md LICENSE pkg/
+          cd pkg
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+          ls -l
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: appleseum-${{ matrix.target }}
+          path: pkg/
+          if-no-files-found: error
+          compression-level: 6
