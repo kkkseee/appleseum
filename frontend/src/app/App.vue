@@ -264,6 +264,7 @@ onScopeDispose(
           :state="session.current"
           :logging-out="session.busy"
           @logout="requestLogout"
+          @refresh="session.refresh"
         />
         <LibraryView
           v-else-if="workspace === 'library'"

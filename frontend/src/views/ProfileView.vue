@@ -10,12 +10,13 @@ import { date, region } from '../i18n/format.ts'
 import { errorText, t, useErrorMessage } from '../i18n/index.ts'
 import Icon from '../components/Icon.vue'
 import MessageDialog from '../components/MessageDialog.vue'
+import SavedAccountsPanel from '../components/SavedAccountsPanel.vue'
 
 const drmPollIntervalMs = 1_500
 const maxQuietPollErrors = 3
 
 const props = defineProps<{ state: State; loggingOut: boolean }>()
-const emit = defineEmits<{ logout: [] }>()
+const emit = defineEmits<{ logout: []; refresh: [] }>()
 const latest = useLatest()
 const profile = ref<ProfileSummary | null>(null)
 const loading = ref(false)
@@ -181,6 +182,7 @@ onMounted(() => load())
           </dd>
         </div>
       </dl>
+      <SavedAccountsPanel @switched="emit('refresh')" />
       <div class="profile-actions">
         <button class="danger" :disabled="loggingOut || busy" @click="emit('logout')">
           <Icon name="logout" :size="18" />

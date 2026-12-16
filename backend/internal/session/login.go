@@ -247,6 +247,7 @@ func (w *Workspace) install(ctx context.Context, session account.Session, input 
 	w.wakeWorker()
 	label := cmp.Or(identity.Account.Email, identity.Account.Name)
 	w.mu.Unlock()
+	w.syncPinned(ctx)
 	if !automatic {
 		w.startDrmFetch(identity.Owner, label, true)
 	}

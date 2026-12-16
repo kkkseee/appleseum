@@ -21,6 +21,7 @@ const (
  "amd-domains":["auth.itunes.apple.com","*-buy.itunes.apple.com","*.g.apple.com"],
  "sign-sap-request":{"auth/v1":["native"],"auth/v1/native":["fast"]},
  "volumeStoreDownloadProduct":"https://p42-buy.itunes.apple.com/WebObjects/MZBuy.woa/wa/volumeStoreDownloadProduct",
+ "buyProduct":"https://p42-buy.itunes.apple.com/WebObjects/MZBuy.woa/wa/buyProduct",
  "unknown-server-setting":true
 }`
 )

@@ -24,6 +24,7 @@ const (
 // with the current state.
 var statuses = map[fault.Code]int{
 	fault.InvalidRequest:        http.StatusBadRequest,
+	fault.AppNotFree:            http.StatusUnprocessableEntity,
 	fault.InvalidSelection:      http.StatusBadRequest,
 	fault.SelectionTooLarge:     http.StatusBadRequest,
 	fault.InvalidCredentials:    http.StatusBadRequest,
@@ -65,6 +66,7 @@ var statuses = map[fault.Code]int{
 	fault.LoginProcessingFailed: http.StatusInternalServerError,
 
 	fault.AppleUnavailable:              http.StatusBadGateway,
+	fault.AppPriceUnknown:               http.StatusBadGateway,
 	fault.AppleResponseUnexpected:       http.StatusBadGateway,
 	fault.AppleDeviceVerificationFailed: http.StatusBadGateway,
 	fault.AppleSignInDenied:             http.StatusBadGateway,

@@ -29,6 +29,11 @@ type CatalogCacheSession interface {
 	CatalogWithOptions(ctx context.Context, options applekit.CatalogOptions, progress func(float64)) ([]applekit.CatalogApp, error)
 }
 
+// AcquireSession is optionally implemented by Apple sessions that can obtain a free app license.
+type AcquireSession interface {
+	Acquire(ctx context.Context, appId int64) (applekit.AcquireResult, error)
+}
+
 // Apple signs in on a device and reopens saved sessions; tests substitute synthetic sessions.
 type Apple interface {
 	SignIn(ctx context.Context, device *applekit.Authenticator, login, password, code string) (Session, error)

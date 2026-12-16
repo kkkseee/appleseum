@@ -137,6 +137,25 @@ export interface LoginRequest {
 export interface ServiceLogin {
   service: boolean
 }
+export interface SavedAccount {
+  session_id: string
+  email: string
+  name: string
+  country: string
+  storefront: string
+  pinned: boolean
+}
+export interface SavedAccounts {
+  accounts: SavedAccount[]
+  active_session_id: string
+}
+export interface PinRequest {
+  session_id: string
+  pinned: boolean
+}
+export interface SwitchRequest {
+  session_id: string
+}
 export interface DrmAccountStatus {
   status: DrmKeyStatus
   error: string
@@ -150,6 +169,17 @@ export interface ProfileSummary {
   signedInAt: string
   passwordSaved: boolean
   drm: DrmAccountStatus
+}
+export interface AcquireRequest {
+  url: string
+  app_id: string
+  session_id: string
+}
+export interface AcquireResponse {
+  ok: boolean
+  app_id: string
+  status: string
+  account_email: string
 }
 export interface CatalogItem {
   cursor: string

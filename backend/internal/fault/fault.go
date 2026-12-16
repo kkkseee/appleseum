@@ -8,6 +8,8 @@ import (
 
 const (
 	InvalidRequest        Code = "invalid_request"
+	AppNotFree            Code = "app_not_free"
+	AppPriceUnknown       Code = "app_price_unknown"
 	InvalidSelection      Code = "invalid_selection"
 	SelectionTooLarge     Code = "selection_too_large"
 	InvalidCredentials    Code = "invalid_credentials"

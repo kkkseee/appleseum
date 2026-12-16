@@ -4,6 +4,7 @@ import type { Session } from '../composables/useSession.ts'
 import { t } from '../i18n/index.ts'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
+import SavedAccountsPanel from '../components/SavedAccountsPanel.vue'
 
 const props = defineProps<{ session: Session }>()
 const passwordVisible = ref(false)
@@ -121,6 +122,7 @@ watch(
         </div>
       </form>
     </section>
+    <SavedAccountsPanel class="login-saved" @switched="session.refresh" />
   </main>
   <Modal v-if="showingCodeHelp" :title="t.codeHelp" @close="showingCodeHelp = false">
     <div class="code-help">
@@ -248,6 +250,9 @@ form .remember-me {
 }
 .code-help li + li {
   margin-top: var(--s2);
+}
+.login-saved {
+  margin-top: var(--s4);
 }
 .login-progress {
   min-height: 220px;

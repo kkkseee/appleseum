@@ -1,0 +1,2329 @@
+diff --git a/applekit/acquire.go b/applekit/acquire.go
+new file mode 100644
+index 0000000..88b7e25
+--- /dev/null
++++ b/applekit/acquire.go
+@@ -0,0 +1,30 @@
++package applekit
++
++import (
++	"context"
++
++	"github.com/hyperion-cs/appleseum/applekit/internal/storekit"
++)
++
++const (
++	// AcquireStatusAcquired means Apple granted a new free license.
++	AcquireStatusAcquired = storekit.AcquireStatusAcquired
++	// AcquireStatusAlreadyOwned means the account already had the license.
++	AcquireStatusAlreadyOwned = storekit.AcquireStatusAlreadyOwned
++)
++
++var (
++	// ErrAppNotFree rejects acquiring an app whose App Store price is not zero.
++	ErrAppNotFree = storekit.ErrAppNotFree
++	// ErrAppPriceUnknown means the App Store lookup could not confirm a free price.
++	ErrAppPriceUnknown = storekit.ErrAppPriceUnknown
++)
++
++// AcquireResult is the outcome of obtaining a free App Store license.
++type AcquireResult = storekit.AcquireResult
++
++// Acquire obtains a free license (buyProduct) for an app on the signed-in account.
++// Paid apps and apps whose price cannot be verified are rejected before any request.
++func (c *Client) Acquire(ctx context.Context, appId int64) (AcquireResult, error) {
++	return c.s.Acquire(ctx, appId)
++}
+diff --git a/applekit/appstore_id.go b/applekit/appstore_id.go
+new file mode 100644
+index 0000000..3930d3a
+--- /dev/null
++++ b/applekit/appstore_id.go
+@@ -0,0 +1,52 @@
++package applekit
++
++import (
++	"net/url"
++	"regexp"
++	"strconv"
++	"strings"
++)
++
++const (
++	maxAdamIdLength = 19
++)
++
++var adamIdPathPattern = regexp.MustCompile(`(?i)(?:^|/)id(\d+)(?:$|/)`)
++
++// ParseAppStoreId reads the numeric adam id from an App Store URL
++// (for example https://apps.apple.com/ru/app/name/id123456789) or a plain id.
++func ParseAppStoreId(value string) (int64, bool) {
++	value = strings.TrimSpace(value)
++	if value == "" || len(value) > 1_024 {
++		return 0, false
++	}
++	if strings.Trim(value, "0123456789") == "" {
++		return parseAdamId(value)
++	}
++	u, err := url.Parse(value)
++	if err != nil || u.Scheme != "https" || u.User != nil || u.Fragment != "" {
++		return 0, false
++	}
++	host := strings.ToLower(u.Hostname())
++	if host != "apps.apple.com" && host != "itunes.apple.com" {
++		return 0, false
++	}
++	if match := adamIdPathPattern.FindStringSubmatch(u.Path); len(match) == 2 {
++		return parseAdamId(match[1])
++	}
++	if id := u.Query().Get("id"); id != "" {
++		return parseAdamId(id)
++	}
++	return 0, false
++}
++
++func parseAdamId(value string) (int64, bool) {
++	if value == "" || len(value) > maxAdamIdLength || len(value) > 1 && value[0] == '0' || strings.Trim(value, "0123456789") != "" {
++		return 0, false
++	}
++	id, err := strconv.ParseInt(value, 10, 64)
++	if err != nil || id <= 0 {
++		return 0, false
++	}
++	return id, true
++}
+diff --git a/applekit/appstore_id_test.go b/applekit/appstore_id_test.go
+new file mode 100644
+index 0000000..48d93bf
+--- /dev/null
++++ b/applekit/appstore_id_test.go
+@@ -0,0 +1,32 @@
++package applekit
++
++import "testing"
++
++func TestParseAppStoreId(t *testing.T) {
++	for _, tc := range []struct {
++		input string
++		id    int64
++		ok    bool
++	}{
++		{"123456789", 123_456_789, true},
++		{"https://apps.apple.com/ru/app/example/id123456789", 123_456_789, true},
++		{"https://apps.apple.com/app/id123456789/", 123_456_789, true},
++		{"https://apps.apple.com/us/app/example/id123456789?mt=8", 123_456_789, true},
++		{"https://itunes.apple.com/app/id42?mt=12", 42, true},
++		{"https://apps.apple.com/app?mt=8&id=777", 777, true},
++		{"http://apps.apple.com/app/id123", 0, false},
++		{"https://evil.example/app/id123", 0, false},
++		{"https://apps.apple.com/app/123", 0, false},
++		{"https://apps.apple.com/app/name-id123", 0, false},
++		{"https://user@apps.apple.com/app/id123", 0, false},
++		{"https://apps.apple.com/app/id0", 0, false},
++		{"0123", 0, false},
++		{"abc", 0, false},
++		{"", 0, false},
++	} {
++		id, ok := ParseAppStoreId(tc.input)
++		if id != tc.id || ok != tc.ok {
++			t.Errorf("ParseAppStoreId(%q) = %d, %v; want %d, %v", tc.input, id, ok, tc.id, tc.ok)
++		}
++	}
++}
+diff --git a/applekit/internal/ams/bag.go b/applekit/internal/ams/bag.go
+index 0c1f951..adba502 100644
+--- a/applekit/internal/ams/bag.go
++++ b/applekit/internal/ams/bag.go
+@@ -99,6 +99,7 @@ type Bag struct {
+ 	MDFinishTemplate    string              `json:"md-finish-provisioning"`
+ 	DownloadURL         string              `json:"volumeStoreDownloadProduct"`
+ 	RedownloadURL       string              `json:"redownloadProduct"`
++	BuyProductURL       string              `json:"buyProduct"`
+ 	AMDDomains          []string            `json:"amd-domains"`
+ 	SAPRequestRules     map[string][]string `json:"sign-sap-request"`
+ }
+@@ -160,6 +161,7 @@ func ParseBag(body []byte) (*Bag, error) {
+ 		{"authorizeMachine", bag.AuthorizeMachineURL, false},
+ 		{"volumeStoreDownloadProduct", bag.DownloadURL, false},
+ 		{"redownloadProduct", bag.RedownloadURL, false},
++		{"buyProduct", bag.BuyProductURL, false},
+ 	} {
+ 		if endpoint.value == "" && endpoint.required {
+ 			return nil, fmt.Errorf("AMS bag is missing %s", endpoint.name)
+diff --git a/applekit/internal/applebackemu/bag.go b/applekit/internal/applebackemu/bag.go
+index 267c333..6199471 100644
+--- a/applekit/internal/applebackemu/bag.go
++++ b/applekit/internal/applebackemu/bag.go
+@@ -21,6 +21,7 @@ const (
+  "amd-domains":["auth.itunes.apple.com","*-buy.itunes.apple.com","*.g.apple.com"],
+  "sign-sap-request":{"auth/v1":["native"],"auth/v1/native":["fast"]},
+  "volumeStoreDownloadProduct":"https://p42-buy.itunes.apple.com/WebObjects/MZBuy.woa/wa/volumeStoreDownloadProduct",
++ "buyProduct":"https://p42-buy.itunes.apple.com/WebObjects/MZBuy.woa/wa/buyProduct",
+  "unknown-server-setting":true
+ }`
+ )
+diff --git a/applekit/internal/storekit/acquire.go b/applekit/internal/storekit/acquire.go
+new file mode 100644
+index 0000000..f58a46e
+--- /dev/null
++++ b/applekit/internal/storekit/acquire.go
+@@ -0,0 +1,281 @@
++package storekit
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"math"
++	"net/http"
++	"net/url"
++	"strconv"
++	"strings"
++
++	"howett.net/plist"
++
++	"github.com/hyperion-cs/appleseum/applekit/internal/httpx"
++	"github.com/hyperion-cs/appleseum/applekit/internal/plistutil"
++)
++
++const (
++	// AcquireStatusAcquired is a newly granted free license.
++	AcquireStatusAcquired = "acquired"
++	// AcquireStatusAlreadyOwned is a license the account already had.
++	AcquireStatusAlreadyOwned = "already_owned"
++)
++
++const (
++	acquirePricingParameters = "STDQ"
++	acquireFallbackPath      = "/WebObjects/MZBuy.woa/wa/buyProduct"
++	acquireMaxResponseSize   = 4_194_304
++	acquireLookupMaxSize     = 1_048_576
++	acquireMaxAttempts       = 6
++	acquireFreePrice         = "0"
++)
++
++var (
++	// ErrAppNotFree rejects paid apps before any purchase request is sent.
++	ErrAppNotFree = errors.New("app is not free: paid apps cannot be acquired")
++	// ErrAppPriceUnknown means the public App Store lookup did not confirm a zero price.
++	ErrAppPriceUnknown = errors.New("app price could not be verified as free")
++)
++
++// AcquireResult is the outcome of obtaining a free App Store license.
++type AcquireResult struct {
++	AppId  int64
++	Status string
++}
++
++// Acquire obtains a free license for appId through Apple's buyProduct endpoint.
++// The price is checked through the public App Store lookup first: a paid app or
++// an app whose price is unknown never reaches the purchase endpoint.
++func (s *Session) Acquire(ctx context.Context, appId int64) (AcquireResult, error) {
++	if appId <= 0 {
++		return AcquireResult{}, errors.New("acquire requires a positive app id")
++	}
++	if err := ctx.Err(); err != nil {
++		return AcquireResult{}, err
++	}
++	if err := s.confirmFreePrice(ctx, appId); err != nil {
++		return AcquireResult{}, err
++	}
++	endpoint, err := s.buyProductEndpoint()
++	if err != nil {
++		return AcquireResult{}, err
++	}
++	kb, err := s.kbsync(ctx)
++	if err != nil {
++		return AcquireResult{}, err
++	}
++	body, err := plist.Marshal(map[string]any{
++		"appExtVrsId":               "0",
++		"buyWithoutAuthorization":   "true",
++		"creditDisplay":             "",
++		"guid":                      s.Account.Guid,
++		"hasAskedToFulfillPreorder": "true",
++		"hasBeenAuthedForBuy":       "true",
++		"hasDoneAgeCheck":           "true",
++		"kbsync":                    kb,
++		"needDiv":                   "0",
++		"origPage":                  "Software-" + strconv.FormatInt(appId, 10),
++		"origPageLocation":          "Buy",
++		"price":                     acquireFreePrice,
++		"pricingParameters":         acquirePricingParameters,
++		"productType":               "C",
++		"salableAdamId":             strconv.FormatInt(appId, 10),
++		"serialNumber":              deviceSerialNumber(s.Account.Guid),
++	}, plist.XMLFormat)
++	if err != nil {
++		return AcquireResult{}, err
++	}
++	reqCtx := httpx.WithPlatform(httpx.WithProfile(ctx, httpx.Configurator), s.Platform())
++	for attempt := 0; attempt < acquireMaxAttempts; attempt++ {
++		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
++		if err != nil {
++			return AcquireResult{}, err
++		}
++		if s.amd.Provider != nil {
++			headers, err := s.metadata.Headers()
++			if err != nil {
++				return AcquireResult{}, err
++			}
++			req.Header = headers
++			if err := s.addAmdHeaders(req.Header); err != nil {
++				return AcquireResult{}, err
++			}
++		} else {
++			req.Header.Set("User-Agent", httpx.UserAgentFor(reqCtx))
++		}
++		req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
++		req.Header.Set("iCloud-DSID", s.Account.DirectoryServicesId)
++		req.Header.Set("X-Dsid", s.Account.DirectoryServicesId)
++		req.Header.Set("X-Apple-Store-Front", s.Account.StoreFront)
++		req.Header.Set("X-Token", s.Account.PasswordToken)
++		resp, err := s.Client.Do(req)
++		if err != nil {
++			return AcquireResult{}, fmt.Errorf("acquire request: %w", err)
++		}
++		raw, readErr := httpx.ReadResponseBody(resp, acquireMaxResponseSize)
++		resp.Body.Close()
++		if readErr != nil {
++			return AcquireResult{}, readErr
++		}
++		if action := resp.Header.Get("X-Apple-AMD-Action"); action != "" {
++			if s.amd.Provider == nil {
++				return AcquireResult{}, fmt.Errorf("acquire requires AMD action %q without a controller", action)
++			}
++			if attempt == acquireMaxAttempts-1 {
++				return AcquireResult{}, errors.New("acquire exceeded the AMD action limit")
++			}
++			handled, err := s.amd.HandleAction(ctx, s.Client, s.metadata, resp.Header, s.Account.Guid, s.now())
++			if err != nil {
++				return AcquireResult{}, fmt.Errorf("acquire AMD action: %w", err)
++			}
++			if handled {
++				continue
++			}
++		}
++		if authenticationRejected(resp.StatusCode, raw) {
++			return AcquireResult{}, s.rejected("acquire", resp.StatusCode)
++		}
++		return s.acquireResult(appId, resp.StatusCode, raw)
++	}
++	return AcquireResult{}, errors.New("acquire exceeded the AMD action limit")
++}
++
++// acquireResult classifies Apple's buyProduct reply. An already-owned license
++// comes back either as failureType 5002 or as HTTP 500.
++func (s *Session) acquireResult(appId int64, status int, raw []byte) (AcquireResult, error) {
++	if status == http.StatusInternalServerError && len(bytes.TrimSpace(raw)) == 0 {
++		return AcquireResult{AppId: appId, Status: AcquireStatusAlreadyOwned}, nil
++	}
++	data := map[string]any{}
++	decodeErr := decodePlist(raw, &data)
++	if status != http.StatusOK {
++		if status == http.StatusInternalServerError && decodeErr != nil {
++			return AcquireResult{AppId: appId, Status: AcquireStatusAlreadyOwned}, nil
++		}
++		return AcquireResult{}, fmt.Errorf("acquire HTTP %d", status)
++	}
++	if decodeErr != nil {
++		return AcquireResult{}, fmt.Errorf("acquire response: %w", decodeErr)
++	}
++	failureType := numToString(data["failureType"])
++	if failureType == "5002" {
++		return AcquireResult{AppId: appId, Status: AcquireStatusAlreadyOwned}, nil
++	}
++	if reason := reauthenticationReason(data); reason != "" {
++		return AcquireResult{}, s.rejectedFor("acquire", status, reason)
++	}
++	message := asString(data["customerMessage"])
++	if message == "Subscription Required" {
++		return AcquireResult{}, errors.New("acquire requires an Apple Arcade subscription")
++	}
++	if failureType != "" || message != "" {
++		return AcquireResult{}, fmt.Errorf("acquire refused: failureType=%q customerMessage=%q", failureType, message)
++	}
++	if asString(data["jingleDocType"]) != "purchaseSuccess" {
++		return AcquireResult{}, errors.New("acquire failed: unexpected response document")
++	}
++	if result, ok := plistutil.Int64(data["status"]); !ok || result != 0 {
++		return AcquireResult{}, errors.New("acquire failed: Apple did not report success")
++	}
++	s.authenticated()
++	return AcquireResult{AppId: appId, Status: AcquireStatusAcquired}, nil
++}
++
++// buyProductEndpoint uses the bag's buyProduct URL, or the pod-based Apple path.
++func (s *Session) buyProductEndpoint() (string, error) {
++	endpoint := s.amd.Bag.BuyProductURL
++	if endpoint == "" {
++		endpoint = "https://" + s.buyHost() + acquireFallbackPath
++	}
++	if !httpx.IsAppleUrl(endpoint) {
++		return "", errors.New("bag has an invalid buyProduct endpoint")
++	}
++	u, err := url.Parse(endpoint)
++	if err != nil {
++		return "", err
++	}
++	query := u.Query()
++	query.Set("guid", s.Account.Guid)
++	u.RawQuery = query.Encode()
++	return u.String(), nil
++}
++
++// confirmFreePrice reads the public App Store lookup for the account's
++// storefront. Only a confirmed price of zero proceeds to purchase.
++func (s *Session) confirmFreePrice(ctx context.Context, appId int64) error {
++	country := CountryFromStorefront(s.Account.StoreFront)
++	if country == "" {
++		country = "us"
++	}
++	query := url.Values{
++		"id":      {strconv.FormatInt(appId, 10)},
++		"country": {country},
++		"entity":  {"software"},
++	}
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, itunesLookupUrl+"?"+query.Encode(), nil)
++	if err != nil {
++		return err
++	}
++	resp, err := s.Client.Do(req)
++	if err != nil {
++		return fmt.Errorf("acquire price lookup: %w", err)
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		return fmt.Errorf("acquire price lookup HTTP %d", resp.StatusCode)
++	}
++	raw, err := httpx.ReadResponseBody(resp, acquireLookupMaxSize)
++	if err != nil {
++		return err
++	}
++	var reply struct {
++		Results []struct {
++			TrackId    int64           `json:"trackId"`
++			Price      json.RawMessage `json:"price"`
++			TrackPrice json.RawMessage `json:"trackPrice"`
++		} `json:"results"`
++	}
++	if err := json.Unmarshal(raw, &reply); err != nil {
++		return fmt.Errorf("acquire price lookup: %w", err)
++	}
++	for _, result := range reply.Results {
++		if result.TrackId != appId {
++			continue
++		}
++		for _, value := range []json.RawMessage{result.Price, result.TrackPrice} {
++			price, free, known := parseLookupPrice(value)
++			if !known {
++				continue
++			}
++			if !free {
++				return fmt.Errorf("%w (price %s)", ErrAppNotFree, price)
++			}
++			return nil
++		}
++		return fmt.Errorf("%w: app %d has no price in the store lookup", ErrAppPriceUnknown, appId)
++	}
++	return fmt.Errorf("%w: app %d is absent from the store lookup", ErrAppPriceUnknown, appId)
++}
++
++func parseLookupPrice(raw json.RawMessage) (price string, free, known bool) {
++	text := strings.TrimSpace(string(raw))
++	if text == "" || text == "null" {
++		return "", false, false
++	}
++	if text[0] == '"' {
++		var value string
++		if json.Unmarshal(raw, &value) != nil {
++			return "", false, false
++		}
++		text = strings.TrimSpace(value)
++	}
++	value, err := strconv.ParseFloat(text, 64)
++	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
++		return text, false, false
++	}
++	return text, value == 0, true
++}
+diff --git a/applekit/internal/storekit/acquire_test.go b/applekit/internal/storekit/acquire_test.go
+new file mode 100644
+index 0000000..a7dd734
+--- /dev/null
++++ b/applekit/internal/storekit/acquire_test.go
+@@ -0,0 +1,236 @@
++package storekit
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/url"
++	"testing"
++
++	"github.com/hyperion-cs/appleseum/applekit/internal/ams"
++	"github.com/hyperion-cs/appleseum/applekit/internal/applebackemu"
++	"github.com/hyperion-cs/appleseum/applekit/internal/plistutil"
++)
++
++const (
++	acquireFixtureUrl = "https://p42-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/buyProduct"
++)
++
++func acquireAccount() Account {
++	account := downloadAccount()
++	account.Pod = "42"
++	return account
++}
++
++func acquireBackend(t *testing.T, bag ams.Bag, account Account, steps ...applebackemu.Step) (*Session, *applebackemu.Server) {
++	t.Helper()
++	s, backend := catalogBackend(t, applebackemu.InMemory, steps...)
++	s.Account = account
++	s.hardware = []byte{0, 17, 34, 51, 68, 85}
++	s.amd.Bag = bag
++	return s, backend
++}
++
++func acquireStep(t *testing.T, account Account, endpoint string, appId int64, response applebackemu.Response) applebackemu.Step {
++	t.Helper()
++	u, err := url.Parse(endpoint)
++	if err != nil {
++		t.Fatal(err)
++	}
++	query := u.Query()
++	query.Set("guid", account.Guid)
++	u.RawQuery = query.Encode()
++	expected := map[string]string{
++		"appExtVrsId":               "0",
++		"buyWithoutAuthorization":   "true",
++		"creditDisplay":             "",
++		"guid":                      account.Guid,
++		"hasAskedToFulfillPreorder": "true",
++		"hasBeenAuthedForBuy":       "true",
++		"hasDoneAgeCheck":           "true",
++		"needDiv":                   "0",
++		"origPage":                  fmt.Sprintf("Software-%d", appId),
++		"origPageLocation":          "Buy",
++		"price":                     "0",
++		"pricingParameters":         "STDQ",
++		"productType":               "C",
++		"salableAdamId":             fmt.Sprintf("%d", appId),
++	}
++	header := http.Header{
++		"Content-Type":        {"application/x-www-form-urlencoded; charset=utf-8"},
++		"iCloud-DSID":         {account.DirectoryServicesId},
++		"X-Dsid":              {account.DirectoryServicesId},
++		"X-Apple-Store-Front": {account.StoreFront},
++		"X-Token":             {account.PasswordToken},
++	}
++	return applebackemu.Step{
++		Name: "buy product", Method: http.MethodPost, Url: u.String(), Header: header, Response: response,
++		Check: func(request applebackemu.Request) error {
++			var body map[string]any
++			if _, err := plistutil.Unmarshal(request.Body, &body); err != nil {
++				return fmt.Errorf("invalid buyProduct plist: %w", err)
++			}
++			if len(body) != len(expected)+2 {
++				return fmt.Errorf("buyProduct field count %d", len(body))
++			}
++			for name, value := range expected {
++				if body[name] != value {
++					return fmt.Errorf("buyProduct field %s mismatch", name)
++				}
++			}
++			if kb, _ := body["kbsync"].(string); kb == "" {
++				return errors.New("buyProduct kbsync missing")
++			}
++			if serial, _ := body["serialNumber"].(string); len(serial) != 10 {
++				return errors.New("buyProduct serialNumber invalid")
++			}
++			return nil
++		},
++	}
++}
++
++func acquireReply(t *testing.T, fields map[string]any) applebackemu.Response {
++	t.Helper()
++	response, err := applebackemu.PlistResponse(fields)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return response
++}
++
++func freeLookup(t *testing.T, body string) applebackemu.Step {
++	t.Helper()
++	return lookupStep(t, "kz", []int64{123}, body)
++}
++
++func TestAcquireFreeAppUsesBagBuyProduct(t *testing.T) {
++	account := acquireAccount()
++	steps := []applebackemu.Step{
++		freeLookup(t, `{"results":[{"trackId":123,"price":0}]}`),
++		acquireStep(t, account, acquireFixtureUrl, 123, acquireReply(t, map[string]any{"jingleDocType": "purchaseSuccess", "status": 0})),
++	}
++	s, backend := acquireBackend(t, ams.Bag{BuyProductURL: acquireFixtureUrl}, account, steps...)
++	result, err := s.Acquire(context.Background(), 123)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if result.AppId != 123 || result.Status != AcquireStatusAcquired {
++		t.Fatalf("unexpected acquire result: %+v", result)
++	}
++	if len(backend.Requests()) != 2 {
++		t.Fatalf("expected lookup and buy requests, got %d", len(backend.Requests()))
++	}
++}
++
++func TestAcquireFallsBackToPodBuyProductEndpoint(t *testing.T) {
++	for _, pod := range []string{"42", ""} {
++		t.Run("pod-"+pod, func(t *testing.T) {
++			account := acquireAccount()
++			account.Pod = pod
++			host := "buy.itunes.apple.com"
++			if pod != "" {
++				host = "p" + pod + "-buy.itunes.apple.com"
++			}
++			endpoint := "https://" + host + acquireFallbackPath
++			steps := []applebackemu.Step{
++				freeLookup(t, `{"results":[{"trackId":123,"trackPrice":"0"}]}`),
++				acquireStep(t, account, endpoint, 123, acquireReply(t, map[string]any{"jingleDocType": "purchaseSuccess", "status": 0})),
++			}
++			s, _ := acquireBackend(t, ams.Bag{}, account, steps...)
++			result, err := s.Acquire(context.Background(), 123)
++			if err != nil || result.Status != AcquireStatusAcquired {
++				t.Fatalf("fallback acquire failed: %+v %v", result, err)
++			}
++		})
++	}
++}
++
++func TestAcquireRejectsPaidAppWithoutPurchaseRequest(t *testing.T) {
++	account := acquireAccount()
++	s, backend := acquireBackend(t, ams.Bag{BuyProductURL: acquireFixtureUrl}, account,
++		freeLookup(t, `{"results":[{"trackId":123,"price":19.99}]}`))
++	_, err := s.Acquire(context.Background(), 123)
++	if !errors.Is(err, ErrAppNotFree) {
++		t.Fatalf("paid app was not rejected: %v", err)
++	}
++	if len(backend.Requests()) != 1 {
++		t.Fatalf("paid app reached the purchase endpoint: %d requests", len(backend.Requests()))
++	}
++}
++
++func TestAcquireRejectsUnknownPriceWithoutPurchaseRequest(t *testing.T) {
++	account := acquireAccount()
++	s, backend := acquireBackend(t, ams.Bag{BuyProductURL: acquireFixtureUrl}, account,
++		freeLookup(t, `{"results":[]}`))
++	_, err := s.Acquire(context.Background(), 123)
++	if !errors.Is(err, ErrAppPriceUnknown) {
++		t.Fatalf("unknown price was not rejected: %v", err)
++	}
++	if len(backend.Requests()) != 1 {
++		t.Fatalf("unknown price reached the purchase endpoint: %d requests", len(backend.Requests()))
++	}
++}
++
++func TestAcquireReportsAlreadyOwned(t *testing.T) {
++	for _, tc := range []struct {
++		name     string
++		response applebackemu.Response
++	}{
++		{"license exists", acquireReply(t, map[string]any{"failureType": "5002", "customerMessage": "Already purchased"})},
++		{"http 500", applebackemu.Response{StatusCode: 500}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			account := acquireAccount()
++			s, _ := acquireBackend(t, ams.Bag{BuyProductURL: acquireFixtureUrl}, account,
++				freeLookup(t, `{"results":[{"trackId":123,"price":0}]}`),
++				acquireStep(t, account, acquireFixtureUrl, 123, tc.response))
++			result, err := s.Acquire(context.Background(), 123)
++			if err != nil || result.Status != AcquireStatusAlreadyOwned || result.AppId != 123 {
++				t.Fatalf("already owned not reported: %+v %v", result, err)
++			}
++		})
++	}
++}
++
++func TestAcquireRefusesExpiredSessionAndFailures(t *testing.T) {
++	account := acquireAccount()
++	s, _ := acquireBackend(t, ams.Bag{BuyProductURL: acquireFixtureUrl}, account,
++		freeLookup(t, `{"results":[{"trackId":123,"price":0}]}`),
++		acquireStep(t, account, acquireFixtureUrl, 123, acquireReply(t, map[string]any{"failureType": "2034"})))
++	if _, err := s.Acquire(context.Background(), 123); !errors.Is(err, ErrSessionExpired) {
++		t.Fatalf("expired token not classified: %v", err)
++	}
++
++	for _, tc := range []struct {
++		name     string
++		response applebackemu.Response
++	}{
++		{"failure", acquireReply(t, map[string]any{"failureType": "2059", "customerMessage": "Item temporarily unavailable"})},
++		{"not purchased", acquireReply(t, map[string]any{"jingleDocType": "buyProductFailure"})},
++		{"status", acquireReply(t, map[string]any{"jingleDocType": "purchaseSuccess", "status": 1})},
++		{"http error", applebackemu.Response{StatusCode: 403, Body: []byte("<plist><dict></dict></plist>")}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			s, _ := acquireBackend(t, ams.Bag{BuyProductURL: acquireFixtureUrl}, account,
++				freeLookup(t, `{"results":[{"trackId":123,"price":0}]}`),
++				acquireStep(t, account, acquireFixtureUrl, 123, tc.response))
++			result, err := s.Acquire(context.Background(), 123)
++			if err == nil || result.Status != "" {
++				t.Fatalf("failure accepted: %+v", result)
++			}
++		})
++	}
++}
++
++func TestAcquireRejectsNonAppleBagEndpoint(t *testing.T) {
++	account := acquireAccount()
++	s, backend := acquireBackend(t, ams.Bag{BuyProductURL: "https://attacker.example/buy"}, account,
++		freeLookup(t, `{"results":[{"trackId":123,"price":0}]}`))
++	if _, err := s.Acquire(context.Background(), 123); err == nil {
++		t.Fatal("non-Apple buyProduct endpoint accepted")
++	}
++	if len(backend.Requests()) != 1 {
++		t.Fatalf("invalid endpoint reached the network: %d requests", len(backend.Requests()))
++	}
++}
+diff --git a/backend/integr_test/accounts_test.go b/backend/integr_test/accounts_test.go
+new file mode 100644
+index 0000000..eff119d
+--- /dev/null
++++ b/backend/integr_test/accounts_test.go
+@@ -0,0 +1,221 @@
++package integration_test
++
++import (
++	"context"
++	"encoding/json"
++	"strings"
++	"testing"
++
++	"github.com/hyperion-cs/appleseum/applekit"
++
++	"appleseum/backend/internal/account"
++	server "appleseum/backend/internal/app"
++	"appleseum/backend/internal/wire"
++)
++
++func signInByCode(signIn func(ctx context.Context, email, password, code string) (account.Session, error)) *testApple {
++	return &testApple{signIn: func(ctx context.Context, email, password, code string) (account.Session, error) {
++		if code == "" {
++			return nil, applekit.ErrTwoFactorRequired
++		}
++		return signIn(ctx, email, password, code)
++	}}
++}
++
++func loginWithCode(t *testing.T, h *harness, email string) {
++	t.Helper()
++	h.request(t, "POST", "/api/login", wire.LoginRequest{Email: email, Password: "password-marker"}, 401, nil)
++	h.request(t, "POST", "/api/login", wire.LoginRequest{Email: email, Password: "password-marker", Code: "123456"}, 200, nil)
++}
++
++func savedAccounts(t *testing.T, h *harness) wire.SavedAccounts {
++	t.Helper()
++	var saved wire.SavedAccounts
++	h.request(t, "GET", "/api/accounts/saved", nil, 200, &saved)
++	return saved
++}
++
++func TestSavedAccountsSurviveLogoutAndSwitch(t *testing.T) {
++	dir := t.TempDir()
++	h := rememberedHarness(t, server.Config{DataDir: dir, Apple: signInByCode(func(_ context.Context, email, _, _ string) (account.Session, error) {
++		return &fakeApple{owner: strings.Split(email, "@")[0]}, nil
++	})})
++	defer stopRemembered(h)
++
++	loginWithCode(t, h, "alice@example.test")
++	saved := savedAccounts(t, h)
++	if saved.ActiveSessionId != "local" || len(saved.Accounts) != 1 || saved.Accounts[0].Email != "alice@example.test" || saved.Accounts[0].Pinned {
++		t.Fatalf("unexpected initial saved accounts: %+v", saved)
++	}
++	h.request(t, "POST", "/api/accounts/pin", wire.PinRequest{SessionId: saved.ActiveSessionId, Pinned: true}, 200, &saved)
++	if len(saved.Accounts) != 1 || !saved.Accounts[0].Pinned {
++		t.Fatalf("active account not marked saved: %+v", saved)
++	}
++	h.request(t, "POST", "/api/logout", nil, 204, nil)
++	var state wire.State
++	h.request(t, "GET", "/api/state", nil, 200, &state)
++	if state.Account != nil {
++		t.Fatal("logout kept the active account")
++	}
++	saved = savedAccounts(t, h)
++	if len(saved.Accounts) != 1 || !saved.Accounts[0].Pinned || saved.Accounts[0].Email != "alice@example.test" || saved.Accounts[0].SessionId == saved.ActiveSessionId {
++		t.Fatalf("saved account lost on logout: %+v", saved)
++	}
++	var raw struct {
++		Accounts []map[string]any `json:"accounts"`
++	}
++	h.request(t, "GET", "/api/accounts/saved", nil, 200, &raw)
++	allowed := map[string]bool{"session_id": true, "email": true, "name": true, "country": true, "storefront": true, "pinned": true}
++	for key := range raw.Accounts[0] {
++		if !allowed[key] {
++			t.Fatalf("saved account exposes unexpected field %q", key)
++		}
++	}
++	snapshotAlice := saved.Accounts[0].SessionId
++	var accountInfo wire.Account
++	h.request(t, "POST", "/api/accounts/switch", wire.SwitchRequest{SessionId: snapshotAlice}, 200, &accountInfo)
++	if accountInfo.Email != "alice@example.test" || accountInfo.Id != "alice" {
++		t.Fatalf("switch returned another account: %+v", accountInfo)
++	}
++	h.request(t, "GET", "/api/state", nil, 200, &state)
++	if state.Account == nil || state.Account.Id != "alice" || !savedAccounts(t, h).Accounts[0].Pinned {
++		t.Fatalf("switched account not active or no longer saved: %+v", state.Account)
++	}
++
++	h.request(t, "POST", "/api/logout", nil, 204, nil)
++	loginWithCode(t, h, "bob@example.test")
++	saved = savedAccounts(t, h)
++	h.request(t, "POST", "/api/accounts/pin", wire.PinRequest{SessionId: saved.ActiveSessionId, Pinned: true}, 200, &saved)
++	h.request(t, "POST", "/api/logout", nil, 204, nil)
++	saved = savedAccounts(t, h)
++	if len(saved.Accounts) != 2 {
++		t.Fatalf("expected two saved accounts, got %+v", saved)
++	}
++	ids := map[string]string{}
++	for _, item := range saved.Accounts {
++		ids[item.Email] = item.SessionId
++	}
++	h.request(t, "POST", "/api/accounts/switch", wire.SwitchRequest{SessionId: ids["alice@example.test"]}, 200, &accountInfo)
++	h.request(t, "GET", "/api/state", nil, 200, &state)
++	if state.Account == nil || state.Account.Id != "alice" {
++		t.Fatalf("switch to alice failed: %+v", state.Account)
++	}
++	if saved = savedAccounts(t, h); len(saved.Accounts) != 2 || saved.Accounts[0].Email != "alice@example.test" || !saved.Accounts[0].Pinned || saved.Accounts[1].Email != "bob@example.test" {
++		t.Fatalf("switch erased another saved session: %+v", saved)
++	}
++	h.request(t, "POST", "/api/accounts/switch", wire.SwitchRequest{SessionId: ids["bob@example.test"]}, 200, &accountInfo)
++	h.request(t, "GET", "/api/state", nil, 200, &state)
++	if state.Account == nil || state.Account.Id != "bob" {
++		t.Fatalf("switch to bob failed: %+v", state.Account)
++	}
++	h.request(t, "POST", "/api/logout", nil, 204, nil)
++	if saved = savedAccounts(t, h); len(saved.Accounts) != 2 {
++		t.Fatalf("logout erased saved sessions: %+v", saved)
++	}
++	h.request(t, "POST", "/api/accounts/pin", wire.PinRequest{SessionId: ids["bob@example.test"], Pinned: false}, 200, &saved)
++	if len(saved.Accounts) != 1 || saved.Accounts[0].Email != "alice@example.test" {
++		t.Fatalf("unpin did not remove only bob: %+v", saved)
++	}
++}
++
++type acquireApple struct {
++	fakeApple
++	acquire func(ctx context.Context, appId int64) (applekit.AcquireResult, error)
++}
++
++func (f *acquireApple) Acquire(ctx context.Context, appId int64) (applekit.AcquireResult, error) {
++	return f.acquire(ctx, appId)
++}
++
++func TestAcquireEndpointAcquiresFreeAppAndMapsErrors(t *testing.T) {
++	dir := t.TempDir()
++	var acquired []int64
++	var usedBy []string
++	h := rememberedHarness(t, server.Config{DataDir: dir, Apple: signInByCode(func(_ context.Context, email, _, _ string) (account.Session, error) {
++		owner := strings.Split(email, "@")[0]
++		session := &acquireApple{fakeApple: fakeApple{owner: owner}}
++		session.acquire = func(_ context.Context, appId int64) (applekit.AcquireResult, error) {
++			acquired = append(acquired, appId)
++			usedBy = append(usedBy, owner)
++			if appId == 999 {
++				return applekit.AcquireResult{}, applekit.ErrAppNotFree
++			}
++			return applekit.AcquireResult{AppId: appId, Status: applekit.AcquireStatusAcquired}, nil
++		}
++		return session, nil
++	})})
++	defer stopRemembered(h)
++	loginWithCode(t, h, "buyer@example.test")
++
++	var result wire.AcquireResponse
++	h.request(t, "POST", "/api/appstore/acquire", wire.AcquireRequest{Url: "https://apps.apple.com/ru/app/example/id123456789"}, 200, &result)
++	if !result.Ok || result.AppId != "123456789" || result.Status != "acquired" || result.AccountEmail != "buyer@example.test" {
++		t.Fatalf("unexpected acquire response: %+v", result)
++	}
++	if len(acquired) != 1 || acquired[0] != 123_456_789 {
++		t.Fatalf("fake Apple did not acquire: %v", acquired)
++	}
++	h.request(t, "POST", "/api/appstore/acquire", wire.AcquireRequest{AppId: "123456789"}, 200, &result)
++	if len(acquired) != 2 || acquired[1] != 123_456_789 {
++		t.Fatal("numeric app_id not accepted")
++	}
++	if _, err := deviceDb(t, dir).Exec("INSERT INTO catalog(id,account_id,app_id,name,delisted) VALUES('owned-555','buyer',555,'Owned',0)"); err != nil {
++		t.Fatal(err)
++	}
++	h.request(t, "POST", "/api/appstore/acquire", wire.AcquireRequest{AppId: "555"}, 200, &result)
++	if result.Status != "already_owned" || result.AccountEmail != "buyer@example.test" || len(acquired) != 2 {
++		t.Fatalf("owned app not skipped: %+v calls=%v", result, acquired)
++	}
++	var failure struct {
++		Code string `json:"code"`
++	}
++	h.request(t, "POST", "/api/appstore/acquire", wire.AcquireRequest{AppId: "999"}, 422, &failure)
++	if failure.Code != "app_not_free" {
++		t.Fatalf("paid app mapped to %q", failure.Code)
++	}
++	for _, input := range []wire.AcquireRequest{
++		{Url: "https://evil.example/app/id123"},
++		{Url: "http://apps.apple.com/app/id123"},
++		{Url: "https://apps.apple.com/ru/app/example"},
++		{AppId: "abc"},
++		{Url: "https://apps.apple.com/app/id123", AppId: "123"},
++	} {
++		body := h.request(t, "POST", "/api/appstore/acquire", input, 400, nil)
++		var rejected map[string]string
++		if err := json.Unmarshal(body, &rejected); err != nil || rejected["code"] != "invalid_request" {
++			t.Fatalf("invalid acquire input accepted: %+v %s", input, body)
++		}
++	}
++	if len(acquired) != 3 {
++		t.Fatalf("rejected input reached Apple: %v", acquired)
++	}
++
++	h.request(t, "POST", "/api/logout", nil, 204, nil)
++	loginWithCode(t, h, "second@example.test")
++	saved := savedAccounts(t, h)
++	h.request(t, "POST", "/api/accounts/pin", wire.PinRequest{SessionId: saved.ActiveSessionId, Pinned: true}, 200, &saved)
++	h.request(t, "POST", "/api/logout", nil, 204, nil)
++	loginWithCode(t, h, "third@example.test")
++	saved = savedAccounts(t, h)
++	var secondId string
++	for _, item := range saved.Accounts {
++		if item.Email == "second@example.test" {
++			secondId = item.SessionId
++		}
++	}
++	if secondId == "" {
++		t.Fatalf("second account snapshot missing: %+v", saved)
++	}
++	h.request(t, "POST", "/api/appstore/acquire", wire.AcquireRequest{AppId: "321", SessionId: secondId}, 200, &result)
++	if result.AccountEmail != "second@example.test" || result.AppId != "321" || result.Status != "acquired" {
++		t.Fatalf("acquire for saved session used wrong account: %+v", result)
++	}
++	if usedBy[len(usedBy)-1] != "second" {
++		t.Fatalf("saved session was not opened: %v", usedBy)
++	}
++	var state wire.State
++	h.request(t, "GET", "/api/state", nil, 200, &state)
++	if state.Account == nil || state.Account.Id != "third" {
++		t.Fatalf("acquire for saved session switched active account: %+v", state.Account)
++	}
++}
+diff --git a/backend/internal/account/session.go b/backend/internal/account/session.go
+index 088918a..53063cd 100644
+--- a/backend/internal/account/session.go
++++ b/backend/internal/account/session.go
+@@ -29,6 +29,11 @@ type CatalogCacheSession interface {
+ 	CatalogWithOptions(ctx context.Context, options applekit.CatalogOptions, progress func(float64)) ([]applekit.CatalogApp, error)
+ }
+ 
++// AcquireSession is optionally implemented by Apple sessions that can obtain a free app license.
++type AcquireSession interface {
++	Acquire(ctx context.Context, appId int64) (applekit.AcquireResult, error)
++}
++
+ // Apple signs in on a device and reopens saved sessions; tests substitute synthetic sessions.
+ type Apple interface {
+ 	SignIn(ctx context.Context, device *applekit.Authenticator, login, password, code string) (Session, error)
+diff --git a/backend/internal/api/accounts.go b/backend/internal/api/accounts.go
+new file mode 100644
+index 0000000..6fb5a92
+--- /dev/null
++++ b/backend/internal/api/accounts.go
+@@ -0,0 +1,19 @@
++package api
++
++import (
++	"net/http"
++
++	"appleseum/backend/internal/wire"
++)
++
++func (a *Server) savedAccounts(r *http.Request, v visit) (wire.SavedAccounts, error) {
++	return v.space.SavedAccounts(r.Context())
++}
++
++func (a *Server) pinAccount(r *http.Request, v visit, input wire.PinRequest) (wire.SavedAccounts, error) {
++	return v.space.PinAccount(r.Context(), input.SessionId, input.Pinned)
++}
++
++func (a *Server) switchAccount(r *http.Request, v visit, input wire.SwitchRequest) (wire.Account, error) {
++	return v.space.SwitchAccount(r.Context(), input.SessionId)
++}
+diff --git a/backend/internal/api/acquire.go b/backend/internal/api/acquire.go
+new file mode 100644
+index 0000000..4505682
+--- /dev/null
++++ b/backend/internal/api/acquire.go
+@@ -0,0 +1,11 @@
++package api
++
++import (
++	"net/http"
++
++	"appleseum/backend/internal/wire"
++)
++
++func (a *Server) acquireApp(r *http.Request, v visit, input wire.AcquireRequest) (wire.AcquireResponse, error) {
++	return v.space.AcquireApp(r.Context(), input.AdamId(), input.SessionId)
++}
+diff --git a/backend/internal/api/respond.go b/backend/internal/api/respond.go
+index 367a347..46ed93b 100644
+--- a/backend/internal/api/respond.go
++++ b/backend/internal/api/respond.go
+@@ -24,6 +24,7 @@ const (
+ // with the current state.
+ var statuses = map[fault.Code]int{
+ 	fault.InvalidRequest:        http.StatusBadRequest,
++	fault.AppNotFree:            http.StatusUnprocessableEntity,
+ 	fault.InvalidSelection:      http.StatusBadRequest,
+ 	fault.SelectionTooLarge:     http.StatusBadRequest,
+ 	fault.InvalidCredentials:    http.StatusBadRequest,
+@@ -65,6 +66,7 @@ var statuses = map[fault.Code]int{
+ 	fault.LoginProcessingFailed: http.StatusInternalServerError,
+ 
+ 	fault.AppleUnavailable:              http.StatusBadGateway,
++	fault.AppPriceUnknown:               http.StatusBadGateway,
+ 	fault.AppleResponseUnexpected:       http.StatusBadGateway,
+ 	fault.AppleDeviceVerificationFailed: http.StatusBadGateway,
+ 	fault.AppleSignInDenied:             http.StatusBadGateway,
+diff --git a/backend/internal/api/routes.go b/backend/internal/api/routes.go
+index 636f8d4..a4f6d6e 100644
+--- a/backend/internal/api/routes.go
++++ b/backend/internal/api/routes.go
+@@ -70,8 +70,12 @@ func (a *Server) table() []route {
+ 		{"PUT /api/table-settings/shares", Action, anyone, noKey, in(http.StatusOK, a.saveShareView)},
+ 		{"POST /api/login", LoginPeer, anyone, keyOffered, raw(a.login, wire.LoginRequest{}, wire.Account{}, wire.ServiceLogin{})},
+ 		{"POST /api/logout", Action, anyone, noKey, raw(a.logout, nil)},
++		{"GET /api/accounts/saved", Read, anyone, noKey, out(http.StatusOK, a.savedAccounts)},
++		{"POST /api/accounts/pin", Action, anyone, noKey, in(http.StatusOK, a.pinAccount)},
++		{"POST /api/accounts/switch", Action, anyone, noKey, in(http.StatusOK, a.switchAccount)},
+ 
+ 		{"GET /api/profile", Read, owner, noKey, out(http.StatusOK, a.profile)},
++		{"POST /api/appstore/acquire", Action, owner, keyRequired, in(http.StatusOK, a.acquireApp)},
+ 
+ 		{"GET /api/catalog", Read, owner, noKey, out(http.StatusOK, a.catalog)},
+ 		{"POST /api/catalog/refresh", Action, owner, keyRequired, out(http.StatusAccepted, a.refreshCatalog)},
+diff --git a/backend/internal/db/database.go b/backend/internal/db/database.go
+index 4506cd7..6bfb730 100644
+--- a/backend/internal/db/database.go
++++ b/backend/internal/db/database.go
+@@ -22,7 +22,7 @@ import (
+ )
+ 
+ const (
+-	schemaVersion = 5
++	schemaVersion = 6
+ 	// The driver runs these on every connection it opens. database/sql replaces
+ 	// a connection after some failures, such as a canceled query, and a PRAGMA
+ 	// run once at startup would not reach the new one: SQLite would then stop
+diff --git a/backend/internal/db/migrations/006.sql b/backend/internal/db/migrations/006.sql
+new file mode 100644
+index 0000000..372bf84
+--- /dev/null
++++ b/backend/internal/db/migrations/006.sql
+@@ -0,0 +1,22 @@
++-- Saved (pinned) Apple account sessions: sealed snapshots that let a workspace
++-- keep several accounts and switch between them without a new sign-in.
++CREATE TABLE pinned_sessions (
++ id TEXT PRIMARY KEY,
++ scope_id TEXT NOT NULL DEFAULT '',
++ owner_id TEXT NOT NULL,
++ email TEXT NOT NULL DEFAULT '',
++ name TEXT NOT NULL DEFAULT '',
++ storefront TEXT NOT NULL DEFAULT '',
++ device_id TEXT REFERENCES devices(id) ON DELETE SET NULL,
++ authenticated_at TEXT NOT NULL DEFAULT '',
++ last_success_at TEXT NOT NULL DEFAULT '',
++ pod TEXT NOT NULL DEFAULT '',
++ bag BLOB,
++ secrets BLOB NOT NULL,
++ password_saved INTEGER NOT NULL DEFAULT 0 CHECK(password_saved IN (0,1)),
++ created_at TEXT NOT NULL DEFAULT ''
++);
++CREATE UNIQUE INDEX pinned_sessions_scope_owner ON pinned_sessions(scope_id,owner_id);
++CREATE INDEX pinned_sessions_scope ON pinned_sessions(scope_id,created_at,id);
++
++PRAGMA user_version=6;
+diff --git a/backend/internal/db/pinned_sessions.go b/backend/internal/db/pinned_sessions.go
+new file mode 100644
+index 0000000..d273483
+--- /dev/null
++++ b/backend/internal/db/pinned_sessions.go
+@@ -0,0 +1,207 @@
++package db
++
++import (
++	"context"
++	"database/sql"
++	"errors"
++	"time"
++
++	"github.com/hyperion-cs/appleseum/applekit"
++
++	"appleseum/backend/internal/fault"
++)
++
++// PinnedSession is a saved Apple account session: identity and parameters
++// readable without the key, and the same sealed secrets as sessions.secrets.
++type PinnedSession struct {
++	Id            string
++	Owner         string
++	Email         string
++	Name          string
++	DeviceId      string
++	Parameters    applekit.SessionParameters
++	Sealed        []byte
++	PasswordSaved bool
++}
++
++// PinnedSessionSummary is what the account list may show; it never carries secrets.
++type PinnedSessionSummary struct {
++	Id         string
++	Owner      string
++	Email      string
++	Name       string
++	Storefront string
++}
++
++// PinnedSessionWrite holds the fields of a snapshot being saved.
++type PinnedSessionWrite struct {
++	ScopeId       string
++	DeviceId      string
++	Owner         string
++	Email         string
++	Name          string
++	Parameters    applekit.SessionParameters
++	Sealed        []byte
++	PasswordSaved bool
++}
++
++// ListPinnedSessions returns saved accounts of one workspace in saving order.
++func (d *Db) ListPinnedSessions(ctx context.Context, scopeId string) ([]PinnedSessionSummary, error) {
++	return collect(ctx, d.conn, func(row scanner) (PinnedSessionSummary, error) {
++		var item PinnedSessionSummary
++		err := row.Scan(&item.Id, &item.Owner, &item.Email, &item.Name, &item.Storefront)
++		return item, err
++	}, "SELECT id,owner_id,email,name,storefront FROM pinned_sessions WHERE scope_id=? ORDER BY created_at,id", scopeId)
++}
++
++// ReadPinnedSession returns one saved account including its sealed secrets.
++func (d *Db) ReadPinnedSession(ctx context.Context, scopeId, id string) (PinnedSession, error) {
++	return readPinnedSession(ctx, d.conn, scopeId, id)
++}
++
++func readPinnedSession(ctx context.Context, q querier, scopeId, id string) (PinnedSession, error) {
++	var record PinnedSession
++	var storefront, authenticated, lastSuccess string
++	var bag []byte
++	err := q.QueryRowContext(ctx, `SELECT id,owner_id,email,name,COALESCE(device_id,''),storefront,authenticated_at,last_success_at,pod,bag,secrets,password_saved
++ FROM pinned_sessions WHERE scope_id=? AND id=?`, scopeId, id).Scan(&record.Id, &record.Owner, &record.Email, &record.Name,
++		&record.DeviceId, &storefront, &authenticated, &lastSuccess, &record.Parameters.Pod, &bag, &record.Sealed, &record.PasswordSaved)
++	if err != nil {
++		return record, found(err)
++	}
++	record.Parameters.Storefront = storefront
++	record.Parameters.AuthenticatedAt, record.Parameters.LastSuccessAt = parseTime(authenticated), parseTime(lastSuccess)
++	if len(bag) > 0 {
++		err = decodeBag(bag, &record.Parameters.Bag)
++	}
++	return record, err
++}
++
++// PinSession saves or refreshes the account's snapshot and returns its id.
++func (d *Db) PinSession(ctx context.Context, input PinnedSessionWrite) (string, error) {
++	bag, err := encodeBag(input.Parameters.Bag)
++	if err != nil {
++		return "", err
++	}
++	var id string
++	err = d.tx(ctx, func(tx *sql.Tx) error {
++		err := tx.QueryRowContext(ctx, "SELECT id FROM pinned_sessions WHERE scope_id=? AND owner_id=?", input.ScopeId, input.Owner).Scan(&id)
++		if errors.Is(err, sql.ErrNoRows) {
++			id = NewId()
++			_, err = tx.ExecContext(ctx, `INSERT INTO pinned_sessions(id,scope_id,owner_id,email,name,storefront,device_id,authenticated_at,last_success_at,pod,bag,secrets,password_saved,created_at)
++ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
++				id, input.ScopeId, input.Owner, input.Email, input.Name, input.Parameters.Storefront, nullableDevice(input.DeviceId),
++				timeText(input.Parameters.AuthenticatedAt), timeText(input.Parameters.LastSuccessAt), input.Parameters.Pod,
++				bag, input.Sealed, input.PasswordSaved, time.Now().UTC().Format(time.RFC3339Nano))
++			return err
++		}
++		if err != nil {
++			return err
++		}
++		_, err = tx.ExecContext(ctx, `UPDATE pinned_sessions SET email=?,name=?,storefront=?,device_id=?,authenticated_at=?,last_success_at=?,pod=?,bag=?,secrets=?,password_saved=?
++ WHERE scope_id=? AND id=?`, input.Email, input.Name, input.Parameters.Storefront, nullableDevice(input.DeviceId),
++			timeText(input.Parameters.AuthenticatedAt), timeText(input.Parameters.LastSuccessAt), input.Parameters.Pod,
++			bag, input.Sealed, input.PasswordSaved, input.ScopeId, id)
++		return err
++	})
++	return id, err
++}
++
++// SyncPinnedSession refreshes an already saved account; an account that was
++// not pinned is left untouched.
++func (d *Db) SyncPinnedSession(ctx context.Context, input PinnedSessionWrite) error {
++	bag, err := encodeBag(input.Parameters.Bag)
++	if err != nil {
++		return err
++	}
++	_, err = d.conn.ExecContext(ctx, `UPDATE pinned_sessions SET email=?,name=?,storefront=?,device_id=?,authenticated_at=?,last_success_at=?,pod=?,bag=?,secrets=?,password_saved=?
++ WHERE scope_id=? AND owner_id=?`, input.Email, input.Name, input.Parameters.Storefront, nullableDevice(input.DeviceId),
++		timeText(input.Parameters.AuthenticatedAt), timeText(input.Parameters.LastSuccessAt), input.Parameters.Pod,
++		bag, input.Sealed, input.PasswordSaved, input.ScopeId, input.Owner)
++	return err
++}
++
++// UpdatePinnedSessionSecrets stores renewed parameters and secrets of a saved account by id.
++func (d *Db) UpdatePinnedSessionSecrets(ctx context.Context, scopeId, id string, parameters applekit.SessionParameters, sealed []byte) error {
++	bag, err := encodeBag(parameters.Bag)
++	if err != nil {
++		return err
++	}
++	n, err := changed(ctx, d.conn, `UPDATE pinned_sessions SET storefront=?,authenticated_at=?,last_success_at=?,pod=?,bag=?,secrets=? WHERE scope_id=? AND id=?`,
++		parameters.Storefront, timeText(parameters.AuthenticatedAt), timeText(parameters.LastSuccessAt), parameters.Pod, bag, sealed, scopeId, id)
++	if err == nil && n == 0 {
++		return fault.NotFound
++	}
++	return err
++}
++
++// UnpinSession removes one saved account from this workspace.
++func (d *Db) UnpinSession(ctx context.Context, scopeId, id string) error {
++	n, err := changed(ctx, d.conn, "DELETE FROM pinned_sessions WHERE scope_id=? AND id=?", scopeId, id)
++	if err == nil && n == 0 {
++		return fault.NotFound
++	}
++	return err
++}
++
++// UnpinOwnerSession removes this workspace's snapshot of one account, if any.
++func (d *Db) UnpinOwnerSession(ctx context.Context, scopeId, owner string) error {
++	_, err := d.conn.ExecContext(ctx, "DELETE FROM pinned_sessions WHERE scope_id=? AND owner_id=?", scopeId, owner)
++	return err
++}
++
++// HasPinnedSession reports whether this workspace keeps a snapshot of the account.
++func (d *Db) HasPinnedSession(ctx context.Context, scopeId, owner string) (bool, error) {
++	return exists(ctx, d.conn, "SELECT 1 FROM pinned_sessions WHERE scope_id=? AND owner_id=?", scopeId, owner)
++}
++
++// SwitchToPinnedSession makes a saved account the active session of the
++// workspace. Other snapshots, including the previous account's, stay saved.
++func (d *Db) SwitchToPinnedSession(ctx context.Context, scopeId, activeId, pinnedId string) (PinnedSession, error) {
++	var target PinnedSession
++	err := d.tx(ctx, func(tx *sql.Tx) error {
++		var err error
++		if target, err = readPinnedSession(ctx, tx, scopeId, pinnedId); err != nil {
++			return err
++		}
++		if target.DeviceId == "" {
++			return fault.ActionUnavailable
++		}
++		found, err := exists(ctx, tx, "SELECT 1 FROM devices WHERE id=?", target.DeviceId)
++		if err != nil {
++			return err
++		}
++		if !found {
++			return fault.ActionUnavailable
++		}
++		bag, err := encodeBag(target.Parameters.Bag)
++		if err != nil {
++			return err
++		}
++		if _, err := tx.ExecContext(ctx, "INSERT INTO accounts(id,name) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name", target.Owner, target.Name); err != nil {
++			return err
++		}
++		if _, err := tx.ExecContext(ctx, "UPDATE devices SET account_id=? WHERE id=?", target.Owner, target.DeviceId); err != nil {
++			return err
++		}
++		n, err := changed(ctx, tx, `UPDATE sessions SET device_id=?,authenticated_at=?,last_success_at=?,storefront=?,pod=?,bag=?,secrets=?,password_saved=?
++ WHERE id=? AND (scope='local' OR expires_at>?)`, target.DeviceId, timeText(target.Parameters.AuthenticatedAt), timeText(target.Parameters.LastSuccessAt),
++			target.Parameters.Storefront, target.Parameters.Pod, bag, target.Sealed, target.PasswordSaved, activeId, time.Now().Unix())
++		if err != nil {
++			return err
++		}
++		if n != 1 {
++			return errors.New("session no longer exists")
++		}
++		// Downloads of the previous account must not continue under the new one.
++		return cancelSessionDownloads(ctx, tx, "?", activeId)
++	})
++	return target, err
++}
++
++func nullableDevice(id string) any {
++	if id == "" {
++		return nil
++	}
++	return id
++}
+diff --git a/backend/internal/db/pinned_sessions_test.go b/backend/internal/db/pinned_sessions_test.go
+new file mode 100644
+index 0000000..c1c854e
+--- /dev/null
++++ b/backend/internal/db/pinned_sessions_test.go
+@@ -0,0 +1,122 @@
++package db
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/hyperion-cs/appleseum/applekit"
++
++	"appleseum/backend/internal/fault"
++)
++
++func seedPinnedDevice(t *testing.T, s *Db, id, accountId string) {
++	t.Helper()
++	uuid := make([]byte, 16)
++	uuid[0] = id[0]
++	uuid[1] = id[len(id)-1]
++	_, err := s.conn.Exec(`INSERT INTO devices(id,account_id,uuid,local_user_id,model,os_version,language,locale,compliance_id,time_zone) VALUES(?,?,?,?,?,?,?,?,?,?)`,
++		id, accountId, uuid, "tester", "MacBookPro18,1", "26.5", "en-US", "en_US", "compliance", "0")
++	if err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestPinnedSessionsSaveListSyncSwitchAndUnpin(t *testing.T) {
++	s := testStore(t)
++	ctx := context.Background()
++	if _, err := s.conn.Exec("INSERT INTO accounts(id,name) VALUES('owner-a','A'),('owner-b','B')"); err != nil {
++		t.Fatal(err)
++	}
++	seedPinnedDevice(t, s, "device-a", "owner-a")
++	seedPinnedDevice(t, s, "device-b", "owner-b")
++	if _, err := s.conn.Exec("INSERT INTO sessions(id,scope,device_id,csrf,secrets,storefront,authenticated_at,last_success_at) VALUES('local','local','device-b','csrf',?,'143469-12,29','2026-01-01T00:00:00Z','2026-01-02T00:00:00Z')", []byte("sealed-b")); err != nil {
++		t.Fatal(err)
++	}
++	paramsA := applekit.SessionParameters{
++		Storefront: "143469-12,29", Pod: "42",
++		AuthenticatedAt: time.Unix(1_700_000_000, 0), LastSuccessAt: time.Unix(1_700_000_100, 0),
++		Bag: applekit.ServiceBag{BuyProductURL: "https://p42-buy.itunes.apple.com/WebObjects/MZBuy.woa/wa/buyProduct"},
++	}
++	input := PinnedSessionWrite{ScopeId: "local", DeviceId: "device-a", Owner: "owner-a", Email: "a@example.test", Name: "Alice", Parameters: paramsA, Sealed: []byte("sealed-a"), PasswordSaved: true}
++	idA, err := s.PinSession(ctx, input)
++	if err != nil {
++		t.Fatal(err)
++	}
++	input.Sealed = []byte("sealed-a2")
++	if again, err := s.PinSession(ctx, input); err != nil || again != idA {
++		t.Fatalf("pinning again changed id: %s %v", again, err)
++	}
++	if _, err := s.PinSession(ctx, PinnedSessionWrite{ScopeId: "other", DeviceId: "device-b", Owner: "owner-b", Email: "b@example.test", Name: "Bob", Parameters: paramsA, Sealed: []byte("sealed-other")}); err != nil {
++		t.Fatal(err)
++	}
++	list, err := s.ListPinnedSessions(ctx, "local")
++	if err != nil || len(list) != 1 || list[0].Id != idA || list[0].Email != "a@example.test" || list[0].Storefront != "143469-12,29" {
++		t.Fatalf("unexpected local list: %+v %v", list, err)
++	}
++	if other, err := s.ListPinnedSessions(ctx, "other"); err != nil || len(other) != 1 || other[0].Owner != "owner-b" {
++		t.Fatalf("scopes not isolated: %+v %v", other, err)
++	}
++	record, err := s.ReadPinnedSession(ctx, "local", idA)
++	if err != nil || record.Owner != "owner-a" || string(record.Sealed) != "sealed-a2" || record.DeviceId != "device-a" || !record.PasswordSaved || record.Parameters.Bag.BuyProductURL == "" || !record.Parameters.AuthenticatedAt.Equal(paramsA.AuthenticatedAt) {
++		t.Fatalf("unexpected saved session: %+v %v", record, err)
++	}
++	if _, err := s.ReadPinnedSession(ctx, "other", idA); !fault.Is(err, fault.NotFound) {
++		t.Fatalf("foreign scope read succeeded: %v", err)
++	}
++	if ok, err := s.HasPinnedSession(ctx, "local", "owner-a"); err != nil || !ok {
++		t.Fatalf("pinned flag lost: %v %v", ok, err)
++	}
++	if ok, err := s.HasPinnedSession(ctx, "local", "owner-b"); err != nil || ok {
++		t.Fatalf("wrong pinned flag: %v %v", ok, err)
++	}
++	input.Sealed = []byte("sealed-a3")
++	input.Parameters.LastSuccessAt = time.Unix(1_700_000_200, 0)
++	if err = s.SyncPinnedSession(ctx, input); err != nil {
++		t.Fatal(err)
++	}
++	if record, err = s.ReadPinnedSession(ctx, "local", idA); err != nil || string(record.Sealed) != "sealed-a3" || !record.Parameters.LastSuccessAt.Equal(input.Parameters.LastSuccessAt) {
++		t.Fatalf("sync lost: %+v %v", record, err)
++	}
++	unknown := input
++	unknown.Owner = "owner-unknown"
++	if err = s.SyncPinnedSession(ctx, unknown); err != nil {
++		t.Fatal(err)
++	}
++	if ok, _ := s.HasPinnedSession(ctx, "local", "owner-unknown"); ok {
++		t.Fatal("sync created a snapshot")
++	}
++	switched, err := s.SwitchToPinnedSession(ctx, "local", "local", idA)
++	if err != nil || switched.Owner != "owner-a" || string(switched.Sealed) != "sealed-a3" {
++		t.Fatalf("switch failed: %+v %v", switched, err)
++	}
++	var deviceId, storefront, secrets string
++	var accountId string
++	if err = s.conn.QueryRow("SELECT COALESCE(device_id,''),storefront,secrets FROM sessions WHERE id='local'").Scan(&deviceId, &storefront, &secrets); err != nil || deviceId != "device-a" || storefront != "143469-12,29" || secrets != "sealed-a3" {
++		t.Fatalf("active session not adopted: %s %s %s %v", deviceId, storefront, secrets, err)
++	}
++	if err = s.conn.QueryRow("SELECT COALESCE(account_id,'') FROM devices WHERE id='device-a'").Scan(&accountId); err != nil || accountId != "owner-a" {
++		t.Fatalf("device not rebound: %s %v", accountId, err)
++	}
++	if _, err = s.SwitchToPinnedSession(ctx, "local", "local", "missing"); !fault.Is(err, fault.NotFound) {
++		t.Fatalf("missing snapshot accepted: %v", err)
++	}
++	if err = s.UnpinSession(ctx, "local", idA); err != nil {
++		t.Fatal(err)
++	}
++	if _, err = s.ReadPinnedSession(ctx, "local", idA); !fault.Is(err, fault.NotFound) {
++		t.Fatalf("unpinned snapshot remains: %v", err)
++	}
++	if err = s.UnpinSession(ctx, "local", idA); !fault.Is(err, fault.NotFound) {
++		t.Fatalf("unpinning twice did not report missing: %v", err)
++	}
++	if _, err = s.PinSession(ctx, input); err != nil {
++		t.Fatal(err)
++	}
++	if err = s.UnpinOwnerSession(ctx, "local", "owner-a"); err != nil {
++		t.Fatal(err)
++	}
++	if ok, _ := s.HasPinnedSession(ctx, "local", "owner-a"); ok {
++		t.Fatal("owner unpin left snapshot")
++	}
++}
+diff --git a/backend/internal/fault/fault.go b/backend/internal/fault/fault.go
+index 4ad72e8..7abbe81 100644
+--- a/backend/internal/fault/fault.go
++++ b/backend/internal/fault/fault.go
+@@ -8,6 +8,8 @@ import (
+ 
+ const (
+ 	InvalidRequest        Code = "invalid_request"
++	AppNotFree            Code = "app_not_free"
++	AppPriceUnknown       Code = "app_price_unknown"
+ 	InvalidSelection      Code = "invalid_selection"
+ 	SelectionTooLarge     Code = "selection_too_large"
+ 	InvalidCredentials    Code = "invalid_credentials"
+diff --git a/backend/internal/session/accounts.go b/backend/internal/session/accounts.go
+new file mode 100644
+index 0000000..e4acbc1
+--- /dev/null
++++ b/backend/internal/session/accounts.go
+@@ -0,0 +1,197 @@
++package session
++
++import (
++	"context"
++
++	"github.com/hyperion-cs/appleseum/applekit"
++
++	"appleseum/backend/internal/db"
++	"appleseum/backend/internal/fault"
++	"appleseum/backend/internal/wire"
++)
++
++// SavedAccounts lists the active account and the saved (pinned) sessions of
++// this workspace. Only identity fields leave the server.
++func (w *Workspace) SavedAccounts(ctx context.Context) (wire.SavedAccounts, error) {
++	rows, err := w.r.db.ListPinnedSessions(ctx, w.Id)
++	if err != nil {
++		return wire.SavedAccounts{}, err
++	}
++	w.mu.Lock()
++	identity, service := w.identity, w.service
++	w.mu.Unlock()
++	result := wire.SavedAccounts{Accounts: []wire.SavedAccount{}, ActiveSessionId: w.Id}
++	activeOwner := ""
++	if identity != nil && !service {
++		activeOwner = identity.Owner
++	}
++	activePinned := false
++	for _, row := range rows {
++		if row.Owner == activeOwner {
++			activePinned = true
++			continue
++		}
++		result.Accounts = append(result.Accounts, wire.SavedAccount{
++			SessionId: row.Id, Email: row.Email, Name: row.Name,
++			Country: applekit.CountryFromStorefront(row.Storefront), Storefront: row.Storefront, Pinned: true,
++		})
++	}
++	if identity != nil && !service {
++		result.Accounts = append([]wire.SavedAccount{{
++			SessionId: w.Id, Email: identity.Account.Email, Name: identity.Account.Name,
++			Country: identity.Account.Country, Storefront: identity.Account.StoreFront, Pinned: activePinned,
++		}}, result.Accounts...)
++	}
++	return result, nil
++}
++
++// PinAccount saves or forgets the encrypted session of the selected account.
++// The active account is named by the workspace session id, saved ones by their snapshot id.
++func (w *Workspace) PinAccount(ctx context.Context, sessionId string, pinned bool) (wire.SavedAccounts, error) {
++	w.mu.Lock()
++	service := w.service
++	w.mu.Unlock()
++	if service {
++		return wire.SavedAccounts{}, fault.ActionUnavailable
++	}
++	if err := w.apple.Lock(ctx); err != nil {
++		return wire.SavedAccounts{}, err
++	}
++	defer w.apple.Unlock()
++	identity := w.currentIdentity()
++	if sessionId == w.Id {
++		if identity == nil {
++			return wire.SavedAccounts{}, fault.SignInRequired
++		}
++		if pinned {
++			write, err := w.activePinnedWrite(ctx)
++			if err != nil {
++				return wire.SavedAccounts{}, err
++			}
++			if _, err = w.r.db.PinSession(ctx, write); err != nil {
++				return wire.SavedAccounts{}, err
++			}
++		} else if err := w.r.db.UnpinOwnerSession(ctx, w.Id, identity.Owner); err != nil {
++			return wire.SavedAccounts{}, err
++		}
++		return w.SavedAccounts(ctx)
++	}
++	record, err := w.r.db.ReadPinnedSession(ctx, w.Id, sessionId)
++	if err != nil {
++		return wire.SavedAccounts{}, err
++	}
++	if pinned {
++		return w.SavedAccounts(ctx)
++	}
++	if identity != nil && record.Owner == identity.Owner {
++		err = w.r.db.UnpinOwnerSession(ctx, w.Id, identity.Owner)
++	} else {
++		err = w.r.db.UnpinSession(ctx, w.Id, sessionId)
++	}
++	if err != nil {
++		return wire.SavedAccounts{}, err
++	}
++	return w.SavedAccounts(ctx)
++}
++
++// SwitchAccount makes a saved account the workspace's active session without
++// removing any snapshot. Its device is rebound to the account it belongs to.
++func (w *Workspace) SwitchAccount(ctx context.Context, sessionId string) (wire.Account, error) {
++	w.mu.Lock()
++	service, busy := w.service, w.login.busy
++	w.mu.Unlock()
++	if service {
++		return wire.Account{}, fault.ActionUnavailable
++	}
++	if sessionId == w.Id {
++		identity := w.currentIdentity()
++		if identity == nil {
++			return wire.Account{}, fault.SignInRequired
++		}
++		return AccountSummary(*identity), nil
++	}
++	if busy {
++		return wire.Account{}, fault.Busy
++	}
++	if err := w.apple.Lock(context.WithoutCancel(ctx)); err != nil {
++		return wire.Account{}, err
++	}
++	defer w.apple.Unlock()
++	ctx = context.WithoutCancel(ctx)
++	w.syncPinned(ctx)
++	record, err := w.r.db.SwitchToPinnedSession(ctx, w.Id, w.Id, sessionId)
++	if err != nil {
++		return wire.Account{}, err
++	}
++	storefront := record.Parameters.Storefront
++	identity := db.Identity{
++		Owner: record.Owner,
++		Account: applekit.Account{
++			Email: record.Email, Name: record.Name,
++			StoreFront: storefront, Country: applekit.CountryFromStorefront(storefront),
++		},
++		Parameters: record.Parameters,
++	}
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	w.device = w.r.db.Device(record.DeviceId, w.Id)
++	if err = w.renewAuthenticator(); err != nil {
++		return wire.Account{}, fault.Of(err)
++	}
++	w.accountCancel()
++	w.accountCtx, w.accountCancel = context.WithCancel(w.ctx)
++	w.identity = &identity
++	w.login = loginState{}
++	w.catalog = catalogState{status: catalogIdle}
++	w.drm.running = false
++	w.drm.owner = ""
++	w.drm.done = nil
++	w.drm.autoCheckedOwner = ""
++	w.auth.CancelVerification()
++	w.cancelOneTimeLocked()
++	w.wakeWorker()
++	return AccountSummary(identity), nil
++}
++
++// activePinnedWrite reads the active encrypted session without decrypting it.
++func (w *Workspace) activePinnedWrite(ctx context.Context) (db.PinnedSessionWrite, error) {
++	record, err := w.r.db.ReadSession(ctx, w.Id)
++	if err != nil {
++		return db.PinnedSessionWrite{}, err
++	}
++	if len(record.Sealed) == 0 {
++		return db.PinnedSessionWrite{}, fault.SignInRequired
++	}
++	deviceId, err := w.r.db.SessionDevice(ctx, w.Id)
++	if err != nil {
++		return db.PinnedSessionWrite{}, fault.Of(err)
++	}
++	passwordSaved, err := w.r.db.SessionPasswordSaved(ctx, w.Id)
++	if err != nil {
++		return db.PinnedSessionWrite{}, err
++	}
++	return db.PinnedSessionWrite{
++		ScopeId: w.Id, DeviceId: deviceId, Owner: record.Owner,
++		Email: record.Account.Email, Name: record.Account.Name,
++		Parameters: record.Parameters, Sealed: record.Sealed, PasswordSaved: passwordSaved,
++	}, nil
++}
++
++// syncPinned refreshes the snapshot of the active account when it is pinned.
++func (w *Workspace) syncPinned(ctx context.Context) {
++	identity := w.currentIdentity()
++	if identity == nil {
++		return
++	}
++	pinned, err := w.r.db.HasPinnedSession(ctx, w.Id, identity.Owner)
++	if err != nil || !pinned {
++		return
++	}
++	write, err := w.activePinnedWrite(ctx)
++	if err != nil {
++		return
++	}
++	if err = w.r.db.SyncPinnedSession(ctx, write); err != nil && w.r.cfg.Report != nil {
++		w.r.cfg.Report("pinned_sync", err)
++	}
++}
+diff --git a/backend/internal/session/acquire.go b/backend/internal/session/acquire.go
+new file mode 100644
+index 0000000..165d018
+--- /dev/null
++++ b/backend/internal/session/acquire.go
+@@ -0,0 +1,210 @@
++package session
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"strconv"
++	"time"
++
++	"github.com/hyperion-cs/appleseum/applekit"
++
++	"appleseum/backend/internal/account"
++	"appleseum/backend/internal/db"
++	"appleseum/backend/internal/fault"
++	"appleseum/backend/internal/wire"
++)
++
++const (
++	acquireTimeout = 3 * time.Minute
++)
++
++// AcquireApp adds a free App Store app to the active account, or to the saved
++// account named by sessionId, and reports whether it was acquired or already owned.
++func (w *Workspace) AcquireApp(ctx context.Context, appId int64, sessionId string) (wire.AcquireResponse, error) {
++	if appId <= 0 {
++		return wire.AcquireResponse{}, fault.InvalidRequest
++	}
++	if sessionId == "" || sessionId == w.Id {
++		return w.acquireActive(ctx, appId)
++	}
++	return w.acquirePinned(ctx, appId, sessionId)
++}
++
++func (w *Workspace) acquireActive(ctx context.Context, appId int64) (wire.AcquireResponse, error) {
++	identity, accountCtx, err := w.signedIn()
++	if err != nil {
++		return wire.AcquireResponse{}, err
++	}
++	ctx, cancel := bound(w.r.cfg.Trace(ctx), accountCtx, acquireTimeout)
++	defer cancel()
++	if err = w.apple.Lock(ctx); err != nil {
++		return wire.AcquireResponse{}, err
++	}
++	defer w.apple.Unlock()
++	_, err = w.r.db.CatalogName(ctx, identity.Owner, appId)
++	if err == nil {
++		return alreadyOwnedResponse(appId, identity.Account.Email), nil
++	}
++	if !fault.Is(err, fault.NotFound) {
++		return wire.AcquireResponse{}, err
++	}
++	var result applekit.AcquireResult
++	err = w.call(ctx, func(session account.Session) error {
++		acquirer, ok := session.(account.AcquireSession)
++		if !ok {
++			return fault.ActionUnavailable
++		}
++		var e error
++		result, e = acquirer.Acquire(ctx, appId)
++		return e
++	})
++	if err != nil {
++		return wire.AcquireResponse{}, w.acquireFailure(ctx, err)
++	}
++	return wire.AcquireResponse{
++		Ok: true, AppId: strconv.FormatInt(appId, 10), Status: result.Status, AccountEmail: identity.Account.Email,
++	}, nil
++}
++
++func (w *Workspace) acquirePinned(ctx context.Context, appId int64, sessionId string) (wire.AcquireResponse, error) {
++	record, err := w.r.db.ReadPinnedSession(ctx, w.Id, sessionId)
++	if err != nil {
++		return wire.AcquireResponse{}, err
++	}
++	_, err = w.r.db.CatalogName(ctx, record.Owner, appId)
++	if err == nil {
++		return alreadyOwnedResponse(appId, record.Email), nil
++	}
++	if !fault.Is(err, fault.NotFound) {
++		return wire.AcquireResponse{}, err
++	}
++	if record.DeviceId == "" {
++		return wire.AcquireResponse{}, fault.ActionUnavailable
++	}
++	ctx, cancel := context.WithTimeout(w.r.cfg.Trace(ctx), acquireTimeout)
++	defer cancel()
++	if err = w.apple.Lock(ctx); err != nil {
++		return wire.AcquireResponse{}, err
++	}
++	defer w.apple.Unlock()
++	key := w.sessionKey()
++	if len(key) != account.KeySize {
++		return wire.AcquireResponse{}, fault.SessionKeyRequired
++	}
++	defer clear(key)
++	secrets, err := account.Open(key, w.Id, record.Sealed)
++	if err != nil {
++		return wire.AcquireResponse{}, fault.SessionKeyRequired
++	}
++	defer secrets.Clear()
++	deviceLock := w.r.deviceLock(record.DeviceId)
++	if err = deviceLock.Lock(ctx); err != nil {
++		return wire.AcquireResponse{}, err
++	}
++	defer deviceLock.Unlock()
++	w.mu.Lock()
++	client := w.transport
++	w.mu.Unlock()
++	var roundTripper http.RoundTripper
++	if client != nil {
++		roundTripper = client.Transport
++	}
++	device := w.r.db.Device(record.DeviceId, w.Id)
++	auth, err := applekit.NewAuthenticator(applekit.AuthenticatorOptions{Store: device, Transport: roundTripper})
++	if err != nil {
++		return wire.AcquireResponse{}, fault.Of(err)
++	}
++	storefront := record.Parameters.Storefront
++	identity := db.Identity{
++		Owner: record.Owner,
++		Account: applekit.Account{
++			Email: record.Email, Name: record.Name,
++			StoreFront: storefront, Country: applekit.CountryFromStorefront(storefront),
++		},
++		Parameters: record.Parameters,
++	}
++	openSecrets := applekit.SessionSecrets{PasswordToken: secrets.PasswordToken, Cookies: append([]applekit.SessionCookie(nil), secrets.Cookies...)}
++	session, err := w.r.cfg.Apple.Open(auth, identity, openSecrets, client)
++	if err != nil {
++		return wire.AcquireResponse{}, fault.Of(err)
++	}
++	acquirer, ok := session.(account.AcquireSession)
++	if !ok {
++		account.Release(session)
++		return wire.AcquireResponse{}, fault.ActionUnavailable
++	}
++	result, acquireErr := acquirer.Acquire(ctx, appId)
++	if acquireErr == nil {
++		if err = w.savePinned(ctx, record, session, secrets.Password, key, auth); err != nil && w.r.cfg.Report != nil {
++			w.r.cfg.Report("pinned_save", err)
++		}
++	}
++	if transportClient := account.Release(session); transportClient != nil {
++		w.mu.Lock()
++		w.transport = transportClient
++		w.mu.Unlock()
++	}
++	if acquireErr != nil {
++		return wire.AcquireResponse{}, savedAcquireFailure(acquireErr)
++	}
++	return wire.AcquireResponse{
++		Ok: true, AppId: strconv.FormatInt(appId, 10), Status: result.Status, AccountEmail: record.Email,
++	}, nil
++}
++
++func (w *Workspace) savePinned(ctx context.Context, record db.PinnedSession, session account.Session, password string, key []byte, auth *applekit.Authenticator) error {
++	secrets, err := session.SessionSecrets()
++	if err != nil {
++		return err
++	}
++	defer func() {
++		secrets.PasswordToken = ""
++		clear(secrets.Cookies)
++	}()
++	sealed, err := account.Seal(key, w.Id, account.Secrets{Password: password, PasswordToken: secrets.PasswordToken, Cookies: secrets.Cookies})
++	if err != nil {
++		return err
++	}
++	if err = account.Register(auth, session); err != nil {
++		return err
++	}
++	return w.r.db.UpdatePinnedSessionSecrets(ctx, w.Id, record.Id, session.SessionParameters(), sealed)
++}
++
++func alreadyOwnedResponse(appId int64, email string) wire.AcquireResponse {
++	return wire.AcquireResponse{Ok: true, AppId: strconv.FormatInt(appId, 10), Status: applekit.AcquireStatusAlreadyOwned, AccountEmail: email}
++}
++
++func (w *Workspace) acquireFailure(ctx context.Context, err error) error {
++	var code fault.Code
++	if errors.As(err, &code) {
++		return code
++	}
++	switch {
++	case errors.Is(err, applekit.ErrAppNotFree):
++		return fault.AppNotFree
++	case errors.Is(err, applekit.ErrAppPriceUnknown):
++		return fault.AppPriceUnknown
++	}
++	return w.appleFailure(ctx, err)
++}
++
++// savedAcquireFailure maps an error of a saved (not active) account without
++// signing the workspace's active account out.
++func savedAcquireFailure(err error) error {
++	var code fault.Code
++	if errors.As(err, &code) {
++		return code
++	}
++	switch {
++	case errors.Is(err, applekit.ErrAppNotFree):
++		return fault.AppNotFree
++	case errors.Is(err, applekit.ErrAppPriceUnknown):
++		return fault.AppPriceUnknown
++	case errors.Is(err, applekit.ErrSessionExpired):
++		return fault.SessionExpired
++	default:
++		return fault.AppleUnavailable
++	}
++}
+diff --git a/backend/internal/session/apple.go b/backend/internal/session/apple.go
+index 1ce2731..4816fc2 100644
+--- a/backend/internal/session/apple.go
++++ b/backend/internal/session/apple.go
+@@ -188,9 +188,16 @@ func (w *Workspace) save(ctx context.Context, session account.Session, epoch con
+ 	device.SaveWith(&write)
+ 	err = account.Register(auth, session)
+ 	if committed := device.SaveWith(nil); err != nil || committed {
++		if err == nil {
++			w.syncPinned(ctx)
++		}
++		return err
++	}
++	if err = write.Commit(ctx, w.r.db); err != nil {
+ 		return err
+ 	}
+-	return write.Commit(ctx, w.r.db)
++	w.syncPinned(ctx)
++	return nil
+ }
+ 
+ func (w *Workspace) seal(session account.Session, password string) (db.SessionWrite, error) {
+diff --git a/backend/internal/session/login.go b/backend/internal/session/login.go
+index 4eec475..eb94c45 100644
+--- a/backend/internal/session/login.go
++++ b/backend/internal/session/login.go
+@@ -247,6 +247,7 @@ func (w *Workspace) install(ctx context.Context, session account.Session, input
+ 	w.wakeWorker()
+ 	label := cmp.Or(identity.Account.Email, identity.Account.Name)
+ 	w.mu.Unlock()
++	w.syncPinned(ctx)
+ 	if !automatic {
+ 		w.startDrmFetch(identity.Owner, label, true)
+ 	}
+diff --git a/backend/internal/wire/accounts.go b/backend/internal/wire/accounts.go
+new file mode 100644
+index 0000000..2f32555
+--- /dev/null
++++ b/backend/internal/wire/accounts.go
+@@ -0,0 +1,92 @@
++package wire
++
++import (
++	"strings"
++
++	"github.com/hyperion-cs/appleseum/applekit"
++
++	"appleseum/backend/internal/fault"
++)
++
++const (
++	maxAccountSessionId = 128
++	maxAcquireUrl       = 1_024
++	maxAcquireAppId     = 32
++)
++
++// SavedAccount is one account session available in this workspace: identity
++// and whether its session is saved. Secrets never appear in API responses.
++type SavedAccount struct {
++	SessionId  string `json:"session_id"`
++	Email      string `json:"email"`
++	Name       string `json:"name"`
++	Country    string `json:"country"`
++	Storefront string `json:"storefront"`
++	Pinned     bool   `json:"pinned"`
++}
++
++// SavedAccounts lists the workspace accounts and names the active session.
++type SavedAccounts struct {
++	Accounts        []SavedAccount `json:"accounts"`
++	ActiveSessionId string         `json:"active_session_id"`
++}
++
++// PinRequest turns saving of one account's session on or off.
++type PinRequest struct {
++	SessionId string `json:"session_id"`
++	Pinned    bool   `json:"pinned"`
++}
++
++func (r PinRequest) Validate() error {
++	return invalid(Text(r.SessionId, maxAccountSessionId) && strings.TrimSpace(r.SessionId) != "")
++}
++
++// SwitchRequest selects a saved session as the active account.
++type SwitchRequest struct {
++	SessionId string `json:"session_id"`
++}
++
++func (r SwitchRequest) Validate() error {
++	return invalid(Text(r.SessionId, maxAccountSessionId) && strings.TrimSpace(r.SessionId) != "")
++}
++
++// AcquireRequest names a free App Store app by its store URL or numeric id.
++// SessionId optionally picks a saved account instead of the active one.
++type AcquireRequest struct {
++	Url       string `json:"url"`
++	AppId     string `json:"app_id"`
++	SessionId string `json:"session_id"`
++}
++
++func (r AcquireRequest) Validate() error {
++	hasUrl, hasId := strings.TrimSpace(r.Url) != "", strings.TrimSpace(r.AppId) != ""
++	if hasUrl == hasId || !Text(r.Url, maxAcquireUrl) || !Text(r.AppId, maxAcquireAppId) || !Text(r.SessionId, maxAccountSessionId) {
++		return fault.InvalidRequest
++	}
++	_, ok := r.adamId()
++	return invalid(ok)
++}
++
++// AdamId returns the validated App Store numeric id of the request.
++func (r AcquireRequest) AdamId() int64 {
++	id, _ := r.adamId()
++	return id
++}
++
++func (r AcquireRequest) adamId() (int64, bool) {
++	if appId := strings.TrimSpace(r.AppId); appId != "" {
++		if strings.Trim(appId, "0123456789") != "" {
++			return 0, false
++		}
++		return applekit.ParseAppStoreId(appId)
++	}
++	return applekit.ParseAppStoreId(r.Url)
++}
++
++// AcquireResponse is the outcome of adding a free app to the account.
++type AcquireResponse struct {
++	Ok           bool   `json:"ok"`
++	AppId        string `json:"app_id"`
++	Status       string `json:"status"`
++	AccountEmail string `json:"account_email"`
++}
+diff --git a/frontend/src/api/credentials.ts b/frontend/src/api/credentials.ts
+index 3df6bfb..801833c 100644
+--- a/frontend/src/api/credentials.ts
++++ b/frontend/src/api/credentials.ts
+@@ -13,6 +13,7 @@ const appleActions = new Set([
+   '/shares/preflight',
+   '/shares',
+   '/library/export',
++  '/appstore/acquire',
+ ])
+ 
+ function stored<T>(access: () => T) {
+diff --git a/frontend/src/api/types.ts b/frontend/src/api/types.ts
+index 1be12a5..c862d1a 100644
+--- a/frontend/src/api/types.ts
++++ b/frontend/src/api/types.ts
+@@ -137,6 +137,25 @@ export interface LoginRequest {
+ export interface ServiceLogin {
+   service: boolean
+ }
++export interface SavedAccount {
++  session_id: string
++  email: string
++  name: string
++  country: string
++  storefront: string
++  pinned: boolean
++}
++export interface SavedAccounts {
++  accounts: SavedAccount[]
++  active_session_id: string
++}
++export interface PinRequest {
++  session_id: string
++  pinned: boolean
++}
++export interface SwitchRequest {
++  session_id: string
++}
+ export interface DrmAccountStatus {
+   status: DrmKeyStatus
+   error: string
+@@ -151,6 +170,17 @@ export interface ProfileSummary {
+   passwordSaved: boolean
+   drm: DrmAccountStatus
+ }
++export interface AcquireRequest {
++  url: string
++  app_id: string
++  session_id: string
++}
++export interface AcquireResponse {
++  ok: boolean
++  app_id: string
++  status: string
++  account_email: string
++}
+ export interface CatalogItem {
+   cursor: string
+   purchasedAt: string
+diff --git a/frontend/src/app/App.vue b/frontend/src/app/App.vue
+index 09285d7..47a1061 100644
+--- a/frontend/src/app/App.vue
++++ b/frontend/src/app/App.vue
+@@ -264,6 +264,7 @@ onScopeDispose(
+           :state="session.current"
+           :logging-out="session.busy"
+           @logout="requestLogout"
++          @refresh="session.refresh"
+         />
+         <LibraryView
+           v-else-if="workspace === 'library'"
+diff --git a/frontend/src/components/SavedAccountsPanel.vue b/frontend/src/components/SavedAccountsPanel.vue
+new file mode 100644
+index 0000000..4dbd602
+--- /dev/null
++++ b/frontend/src/components/SavedAccountsPanel.vue
+@@ -0,0 +1,177 @@
++<script setup lang="ts">
++import { computed, onMounted, ref } from 'vue'
++import { apiErrorCode } from '../api/errors.ts'
++import { api } from '../api/http.ts'
++import type { Account, SavedAccount, SavedAccounts } from '../api/types.ts'
++import { errorText, t } from '../i18n/index.ts'
++import { region } from '../i18n/format.ts'
++import Icon from './Icon.vue'
++import ToggleSwitch from './ToggleSwitch.vue'
++
++const emit = defineEmits<{ switched: [] }>()
++const accounts = ref<SavedAccount[]>([])
++const activeSessionId = ref('')
++const loaded = ref(false)
++const busy = ref(false)
++const errorCode = ref('')
++
++const active = computed(() =>
++  accounts.value.find((item) => item.session_id === activeSessionId.value),
++)
++
++async function load() {
++  try {
++    const value = await api.get<SavedAccounts>('/accounts/saved')
++    accounts.value = value.accounts ?? []
++    activeSessionId.value = value.active_session_id ?? ''
++    loaded.value = true
++  } catch {
++    // The panel stays hidden when saved sessions are unavailable.
++  }
++}
++
++async function setPinned(sessionId: string, pinned: boolean) {
++  if (busy.value) return
++  busy.value = true
++  errorCode.value = ''
++  try {
++    const value = await api.post<SavedAccounts>('/accounts/pin', { session_id: sessionId, pinned })
++    accounts.value = value.accounts ?? []
++    activeSessionId.value = value.active_session_id ?? activeSessionId.value
++  } catch (e) {
++    errorCode.value = apiErrorCode(e)
++  } finally {
++    busy.value = false
++  }
++}
++
++function setPinnedActive(pinned: boolean) {
++  if (active.value) return setPinned(active.value.session_id, pinned)
++  return Promise.resolve()
++}
++
++async function switchTo(sessionId: string) {
++  if (busy.value) return
++  busy.value = true
++  errorCode.value = ''
++  try {
++    await api.post<Account>('/accounts/switch', { session_id: sessionId })
++    emit('switched')
++    await load()
++  } catch (e) {
++    errorCode.value = apiErrorCode(e)
++  } finally {
++    busy.value = false
++  }
++}
++
++onMounted(load)
++</script>
++
++<template>
++  <section v-if="loaded && (active || accounts.length)" class="saved-accounts">
++    <div v-if="active" class="saved-accounts-active">
++      <ToggleSwitch
++        :model-value="active.pinned"
++        :label="t.accountSaveSession"
++        @update:model-value="setPinnedActive"
++      />
++      <p class="muted saved-accounts-hint">{{ t.accountSavedSessionHint }}</p>
++    </div>
++    <div v-if="accounts.length" class="saved-accounts-list">
++      <h3>{{ t.accountSavedList }}</h3>
++      <ul>
++        <li v-for="item in accounts" :key="item.session_id" class="saved-account-row">
++          <div class="saved-account-info">
++            <span class="saved-account-name">{{ item.name || item.email }}</span>
++            <span class="muted saved-account-meta">
++              {{ item.email }}
++              <template v-if="item.country">· {{ region(item.country) }}</template>
++            </span>
++          </div>
++          <span v-if="item.session_id === activeSessionId" class="saved-account-badge">
++            {{ t.accountActive }}
++          </span>
++          <template v-else>
++            <button
++              type="button"
++              class="primary"
++              :disabled="busy"
++              @click="switchTo(item.session_id)"
++            >
++              {{ t.accountSwitch }}
++            </button>
++            <button
++              type="button"
++              :disabled="busy"
++              :aria-label="t.accountUnpin"
++              :title="t.accountUnpin"
++              @click="setPinned(item.session_id, false)"
++            >
++              <Icon name="trash" :size="16" />
++            </button>
++          </template>
++        </li>
++      </ul>
++    </div>
++    <p v-if="errorCode" class="muted saved-accounts-error">{{ errorText(errorCode) }}</p>
++  </section>
++</template>
++
++<style>
++.saved-accounts {
++  display: grid;
++  gap: var(--s3);
++  margin-top: var(--s4);
++  padding-top: var(--s4);
++  border-top: 1px solid var(--subtle-line);
++}
++.saved-accounts-hint {
++  font-size: var(--xs);
++  margin: var(--s2) 0 0;
++}
++.saved-accounts-list h3 {
++  font-size: var(--sm);
++  margin: 0 0 var(--s2);
++}
++.saved-accounts-list ul {
++  list-style: none;
++  margin: 0;
++  padding: 0;
++  display: grid;
++  gap: var(--s2);
++}
++.saved-account-row {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: var(--s2);
++  padding: var(--s2) var(--s3);
++  border: 1px solid var(--subtle-line);
++  border-radius: var(--r2);
++  background: var(--soft);
++}
++.saved-account-info {
++  display: grid;
++  gap: 2px;
++  flex: 1;
++  min-width: 160px;
++}
++.saved-account-name {
++  font-size: var(--sm);
++}
++.saved-account-meta {
++  font-size: var(--xs);
++}
++.saved-account-badge {
++  font-size: var(--xs);
++  color: var(--success);
++  background: var(--success-bg);
++  border-radius: var(--pill);
++  padding: 2px var(--s2);
++}
++.saved-accounts-error {
++  font-size: var(--xs);
++  margin: 0;
++}
++</style>
+diff --git a/frontend/src/i18n/groups/errors.ts b/frontend/src/i18n/groups/errors.ts
+index cadf76e..e1f1078 100644
+--- a/frontend/src/i18n/groups/errors.ts
++++ b/frontend/src/i18n/groups/errors.ts
+@@ -29,6 +29,9 @@ export const ru = {
+     https_required: 'Откройте Appleseum по HTTPS.',
+     action_unavailable: 'Дождитесь завершения скачивания выбранных приложений.',
+     invalid_request: 'Проверьте введённые данные.',
++    app_not_free: 'Это платное приложение. Добавлять можно только бесплатные приложения.',
++    app_price_unknown:
++      'Не удалось подтвердить, что приложение бесплатное. Проверьте ссылку и попробуйте позже.',
+     invalid_credentials: 'Укажите почту или телефон, пароль и корректный код подтверждения.',
+     login_failed: 'Не удалось завершить вход. Подробности — в журнале сервера.',
+     two_factor_required: 'Введите код подтверждения.',
+@@ -140,6 +143,9 @@ export const en: typeof ru = {
+     https_required: 'Open Appleseum over HTTPS.',
+     action_unavailable: 'Wait for the selected apps to finish downloading.',
+     invalid_request: 'Check the entered values.',
++    app_not_free: 'This app is paid. Only free apps can be added.',
++    app_price_unknown:
++      'Could not confirm that this app is free. Check the link and try again later.',
+     invalid_credentials:
+       'Enter your email or phone number, password and a valid verification code.',
+     login_failed: 'Could not complete sign-in. See the server log for details.',
+diff --git a/frontend/src/i18n/groups/profile.ts b/frontend/src/i18n/groups/profile.ts
+index 27ffd8a..934cf5b 100644
+--- a/frontend/src/i18n/groups/profile.ts
++++ b/frontend/src/i18n/groups/profile.ts
+@@ -17,6 +17,13 @@ export const ru = {
+   profileAutoRelogin: 'Автоматический повторный вход',
+   profileAutoReloginOn: 'Включён',
+   profileAutoReloginOff: 'Выключен (пароль не сохранён)',
++  accountSaveSession: 'Сохранить сессию',
++  accountSavedSessionHint:
++    'Зашифрованная сессия Apple ID остаётся на сервере после выхода и переключения аккаунта.',
++  accountSavedList: 'Сохранённые аккаунты',
++  accountActive: 'Активный',
++  accountSwitch: 'Переключиться',
++  accountUnpin: 'Убрать из сохранённых',
+   email: 'Apple ID',
+   profileName: 'Имя',
+   accountId: 'ID аккаунта',
+@@ -41,6 +48,13 @@ export const en: typeof ru = {
+   profileAutoRelogin: 'Automatic re-sign-in',
+   profileAutoReloginOn: 'Enabled',
+   profileAutoReloginOff: 'Off (password not saved)',
++  accountSaveSession: 'Save session',
++  accountSavedSessionHint:
++    'The encrypted Apple ID session stays on the server after signing out or switching accounts.',
++  accountSavedList: 'Saved accounts',
++  accountActive: 'Active',
++  accountSwitch: 'Switch',
++  accountUnpin: 'Remove from saved',
+   email: 'Apple ID',
+   profileName: 'Name',
+   accountId: 'Account ID',
+diff --git a/frontend/src/views/LoginView.vue b/frontend/src/views/LoginView.vue
+index 212a747..8293d08 100644
+--- a/frontend/src/views/LoginView.vue
++++ b/frontend/src/views/LoginView.vue
+@@ -4,6 +4,7 @@ import type { Session } from '../composables/useSession.ts'
+ import { t } from '../i18n/index.ts'
+ import Icon from '../components/Icon.vue'
+ import Modal from '../components/Modal.vue'
++import SavedAccountsPanel from '../components/SavedAccountsPanel.vue'
+ 
+ const props = defineProps<{ session: Session }>()
+ const passwordVisible = ref(false)
+@@ -121,6 +122,7 @@ watch(
+         </div>
+       </form>
+     </section>
++    <SavedAccountsPanel class="login-saved" @switched="session.refresh" />
+   </main>
+   <Modal v-if="showingCodeHelp" :title="t.codeHelp" @close="showingCodeHelp = false">
+     <div class="code-help">
+@@ -249,6 +251,9 @@ form .remember-me {
+ .code-help li + li {
+   margin-top: var(--s2);
+ }
++.login-saved {
++  margin-top: var(--s4);
++}
+ .login-progress {
+   min-height: 220px;
+   display: flex;
+diff --git a/frontend/src/views/ProfileView.vue b/frontend/src/views/ProfileView.vue
+index 1b18dc9..efafa8a 100644
+--- a/frontend/src/views/ProfileView.vue
++++ b/frontend/src/views/ProfileView.vue
+@@ -10,12 +10,13 @@ import { date, region } from '../i18n/format.ts'
+ import { errorText, t, useErrorMessage } from '../i18n/index.ts'
+ import Icon from '../components/Icon.vue'
+ import MessageDialog from '../components/MessageDialog.vue'
++import SavedAccountsPanel from '../components/SavedAccountsPanel.vue'
+ 
+ const drmPollIntervalMs = 1_500
+ const maxQuietPollErrors = 3
+ 
+ const props = defineProps<{ state: State; loggingOut: boolean }>()
+-const emit = defineEmits<{ logout: [] }>()
++const emit = defineEmits<{ logout: []; refresh: [] }>()
+ const latest = useLatest()
+ const profile = ref<ProfileSummary | null>(null)
+ const loading = ref(false)
+@@ -181,6 +182,7 @@ onMounted(() => load())
+           </dd>
+         </div>
+       </dl>
++      <SavedAccountsPanel @switched="emit('refresh')" />
+       <div class="profile-actions">
+         <button class="danger" :disabled="loggingOut || busy" @click="emit('logout')">
+           <Icon name="logout" :size="18" />

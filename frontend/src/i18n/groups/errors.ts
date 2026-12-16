@@ -29,6 +29,9 @@ export const ru = {
     https_required: 'Откройте Appleseum по HTTPS.',
     action_unavailable: 'Дождитесь завершения скачивания выбранных приложений.',
     invalid_request: 'Проверьте введённые данные.',
+    app_not_free: 'Это платное приложение. Добавлять можно только бесплатные приложения.',
+    app_price_unknown:
+      'Не удалось подтвердить, что приложение бесплатное. Проверьте ссылку и попробуйте позже.',
     invalid_credentials: 'Укажите почту или телефон, пароль и корректный код подтверждения.',
     login_failed: 'Не удалось завершить вход. Подробности — в журнале сервера.',
     two_factor_required: 'Введите код подтверждения.',
@@ -140,6 +143,9 @@ export const en: typeof ru = {
     https_required: 'Open Appleseum over HTTPS.',
     action_unavailable: 'Wait for the selected apps to finish downloading.',
     invalid_request: 'Check the entered values.',
+    app_not_free: 'This app is paid. Only free apps can be added.',
+    app_price_unknown:
+      'Could not confirm that this app is free. Check the link and try again later.',
     invalid_credentials:
       'Enter your email or phone number, password and a valid verification code.',
     login_failed: 'Could not complete sign-in. See the server log for details.',

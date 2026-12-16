@@ -99,6 +99,7 @@ type Bag struct {
 	MDFinishTemplate    string              `json:"md-finish-provisioning"`
 	DownloadURL         string              `json:"volumeStoreDownloadProduct"`
 	RedownloadURL       string              `json:"redownloadProduct"`
+	BuyProductURL       string              `json:"buyProduct"`
 	AMDDomains          []string            `json:"amd-domains"`
 	SAPRequestRules     map[string][]string `json:"sign-sap-request"`
 }
@@ -160,6 +161,7 @@ func ParseBag(body []byte) (*Bag, error) {
 		{"authorizeMachine", bag.AuthorizeMachineURL, false},
 		{"volumeStoreDownloadProduct", bag.DownloadURL, false},
 		{"redownloadProduct", bag.RedownloadURL, false},
+		{"buyProduct", bag.BuyProductURL, false},
 	} {
 		if endpoint.value == "" && endpoint.required {
 			return nil, fmt.Errorf("AMS bag is missing %s", endpoint.name)

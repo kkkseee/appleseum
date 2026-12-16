@@ -13,6 +13,7 @@ const appleActions = new Set([
   '/shares/preflight',
   '/shares',
   '/library/export',
+  '/appstore/acquire',
 ])
 
 function stored<T>(access: () => T) {

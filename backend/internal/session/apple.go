@@ -188,9 +188,16 @@ func (w *Workspace) save(ctx context.Context, session account.Session, epoch con
 	device.SaveWith(&write)
 	err = account.Register(auth, session)
 	if committed := device.SaveWith(nil); err != nil || committed {
+		if err == nil {
+			w.syncPinned(ctx)
+		}
 		return err
 	}
-	return write.Commit(ctx, w.r.db)
+	if err = write.Commit(ctx, w.r.db); err != nil {
+		return err
+	}
+	w.syncPinned(ctx)
+	return nil
 }
 
 func (w *Workspace) seal(session account.Session, password string) (db.SessionWrite, error) {
